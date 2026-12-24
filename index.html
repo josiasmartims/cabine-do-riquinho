@@ -145,6 +145,26 @@
       .dots i.on{ background:var(--gold); box-shadow:0 0 9px rgba(245,197,66,.8); }
       .dots-row .count{ margin-left:auto; color:var(--muted); font-weight:700; font-size:14px; }
 
+      /* presença na sala (anfitrião, em todas as fases) */
+      .presence-bar{
+        margin-top:12px; background:rgba(18,3,42,.55); border:1.5px solid var(--line);
+        border-radius:14px; padding:12px 14px;
+      }
+      .presence-head{ display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+      .presence-head .lbl{ font-weight:800; letter-spacing:.14em; font-size:13px; color:var(--gold2); text-transform:uppercase; }
+      .presence-head .count{ color:var(--muted); font-weight:700; font-size:14px; }
+      .presence-list{ display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+      .presence-chip{
+        display:inline-flex; align-items:center; gap:8px; max-width:100%;
+        background:rgba(255,248,234,.07); border:1.5px solid var(--line-soft);
+        border-radius:999px; padding:7px 12px 7px 10px; font-weight:700; font-size:15px;
+      }
+      .presence-chip .dot{ width:10px; height:10px; border-radius:50%; background:var(--green); box-shadow:0 0 8px var(--green); flex:none; }
+      .presence-chip .who{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .presence-chip.is-host{ border-color:var(--line); }
+      .presence-chip.is-ganancioso{ border-color:var(--magenta); background:rgba(233,53,193,.16); }
+      .presence-empty{ color:var(--muted); font-weight:600; margin-top:8px; }
+
       .layout{ display:grid; gap:16px; margin-top:16px; align-items:start; }
       @media(min-width:920px){
         .layout{ grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr); }
@@ -219,17 +239,31 @@
       .shout{ margin-top:14px; text-align:center; font-weight:800; font-size:16.5px; line-height:1.5; background:rgba(233,53,193,.14); border:1.5px dashed rgba(233,53,193,.65); border-radius:14px; padding:13px; }
       .shout .big{ font-family:"Archivo Black",sans-serif; letter-spacing:.06em; color:#f9a8e8; }
 
-      /* ganancioso */
-      .versus{ display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:10px; margin:16px 0; }
+      /* ganancioso: as DUAS cores sempre lado a lado */
+      .versus{
+        display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);
+        align-items:center; gap:10px; margin:16px 0; width:100%;
+      }
+      .versus-side{ min-width:0; }
       .color-disc{
-        aspect-ratio:1; max-width:190px; width:100%; margin:0 auto; border-radius:50%;
+        aspect-ratio:1; max-width:190px; width:min(100%,190px); margin:0 auto; border-radius:50%;
         display:flex; align-items:center; justify-content:center; text-align:center; padding:12px;
-        font-family:"Archivo Black",sans-serif; letter-spacing:.08em; text-transform:uppercase;
-        font-size:clamp(19px,5.6vw,30px); border:5px solid rgba(255,248,234,.85);
+        font-family:"Archivo Black",sans-serif; letter-spacing:.04em; text-transform:uppercase;
+        font-size:clamp(16px,5vw,30px); line-height:1.1; overflow-wrap:anywhere;
+        border:5px solid rgba(255,248,234,.85);
         box-shadow:0 16px 36px rgba(0,0,0,.45), inset 0 -14px 26px rgba(0,0,0,.28), inset 0 12px 22px rgba(255,255,255,.22);
       }
-      .vs{ font-family:"Archivo Black",sans-serif; color:var(--gold2); font-size:20px; }
-      .color-cap{ text-align:center; font-weight:800; letter-spacing:.12em; font-size:12.5px; color:var(--faint); text-transform:uppercase; margin-bottom:8px; }
+      .color-disc.disc-current{ outline:4px solid var(--gold); outline-offset:3px; }
+      .color-disc.disc-offered{ outline:4px solid var(--magenta); outline-offset:3px; }
+      .vs{
+        font-family:"Archivo Black",sans-serif; color:var(--gold2); font-size:20px;
+        width:46px; height:46px; border-radius:50%; flex:none;
+        display:flex; align-items:center; justify-content:center;
+        background:rgba(18,3,42,.65); border:2px solid var(--line);
+      }
+      .color-cap{ text-align:center; font-weight:800; letter-spacing:.12em; font-size:12.5px; color:var(--faint); text-transform:uppercase; margin-bottom:10px; }
+      .color-cap.cap-current{ color:var(--gold2); }
+      .color-cap.cap-offered{ color:#f9a8e8; }
       .question{ text-align:center; font-size:clamp(21px,5.8vw,30px); font-weight:800; line-height:1.35; margin:8px 0 4px; }
       .big-choices{ display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:18px; }
       .big-choices .btn{ font-size:clamp(18px,5vw,23px); padding:20px 10px; border-radius:18px; text-transform:uppercase; font-family:"Archivo Black",sans-serif; letter-spacing:.03em; }
@@ -375,6 +409,8 @@
         <div class="stats" id="stats"></div>
 
         <div class="dots-row" id="dots-row"></div>
+
+        <div class="presence-bar hidden" id="host-presence" aria-live="polite"></div>
 
         <div class="layout" id="layout">
           <div id="main-col"></div>
@@ -652,9 +688,13 @@
         heartbeatTimer = setInterval(function(){ if (connected) publishPresence(); }, 10000);
         clearInterval(pruneTimer);
         pruneTimer = setInterval(function(){
-          var before = rosterSignature();
+          // Captura os ids ANTES de podar, sem passar por rosterList()
+          // (que já poda): assim a queda de alguém por timeout é
+          // detectada e a lista de presença atualiza na tela.
+          var beforeIds = Object.keys(roster).sort().join("|");
           pruneRoster();
-          if (rosterSignature() !== before) render();
+          var afterIds = Object.keys(roster).sort().join("|");
+          if (afterIds !== beforeIds) render();
           if (!state && !isHost) render(); // atualiza o aviso de "procurando a sala"
         }, 15000);
         return true;
@@ -1085,6 +1125,7 @@
         renderBanner();
         renderStats();
         renderDots();
+        renderHostPresence();
         var layout = $("layout");
         layout.className = "layout" + (isHost ? " host" : "");
         if (!state){
@@ -1199,6 +1240,34 @@
         var n = rosterList().length;
         return '<div class="panel"><h2>👥 Quem tá na sala (' + n + ")</h2>" +
           rosterHtml(pickable) + "</div>";
+      }
+      // Faixa de presença do anfitrião: visível em TODAS as fases (lobby,
+      // escolha inicial, ofertas, revelação e fim de edição), logo abaixo
+      // do progresso da rodada. Atualiza sozinha quando alguém entra
+      // (presença nova), sai (payload vazio) ou cai (timeout da poda).
+      function renderHostPresence(){
+        var el = $("host-presence");
+        if (!el) return;
+        if (!isHost){
+          el.classList.add("hidden");
+          el.innerHTML = "";
+          return;
+        }
+        var list = rosterList();
+        el.classList.remove("hidden");
+        var chips = list.map(function(p){
+          var isGan = !!(state && state.gananciosoId === p.id);
+          var cls = "presence-chip" + (p.host ? " is-host" : "") + (isGan ? " is-ganancioso" : "");
+          var eu = p.id === myId ? '<span class="badge eu">Você</span>' : "";
+          return '<span class="' + cls + '"><span class="dot" aria-hidden="true"></span>' +
+            '<span class="who">' + esc(p.name) + "</span>" + eu + personBadge(p) + "</span>";
+        }).join("");
+        el.innerHTML =
+          '<div class="presence-head"><span class="lbl">👥 Na sala agora</span>' +
+          '<span class="count">' + list.length + (list.length === 1 ? " pessoa" : " pessoas") + "</span></div>" +
+          (chips
+            ? '<div class="presence-list">' + chips + "</div>"
+            : '<div class="presence-empty">Ninguém na sala ainda — manda o link de convite pra galera!</div>');
       }
       function prizeOf(board, colorId){
         var found = "";
@@ -1364,10 +1433,13 @@
         return html + "</div>";
       }
 
-      function discHtml(colorId, caption){
+      function discHtml(colorId, caption, variant){
         var c = colorOf(colorId);
-        return "<div><div class=\"color-cap\">" + caption + '</div>' +
-          '<div class="color-disc" style="background:' + c.hex + ";color:" + c.texto + '">' + esc(c.nome) + "</div></div>";
+        var capCls = variant ? "color-cap cap-" + variant : "color-cap";
+        var discCls = variant ? "color-disc disc-" + variant : "color-disc";
+        return '<div class="versus-side"><div class="' + capCls + '">' + caption + "</div>" +
+          '<div class="' + discCls + '" role="img" aria-label="' + esc(caption) + ": " + esc(c.nome) +
+          '" style="background:' + c.hex + ";color:" + c.texto + '">' + esc(c.nome) + "</div></div>";
       }
       function gananciosoPanelHtml(){
         var html = '<div class="panel">';
@@ -1381,7 +1453,8 @@
           var a = state.initialPair[0], b = state.initialPair[1];
           html += '<p class="question">Pra começar:<br>você quer ' + esc(colorOf(a).nome.toUpperCase()) +
             " ou " + esc(colorOf(b).nome.toUpperCase()) + "?</p>" +
-            '<div class="versus">' + discHtml(a,"Opção 1") + '<div class="vs">OU</div>' + discHtml(b,"Opção 2") + "</div>" +
+            '<p class="muted" style="text-align:center;margin:0">As duas opções estão aí embaixo, lado a lado. Escolhe uma cor pra começar!</p>' +
+            '<div class="versus">' + discHtml(a,"Opção 1","current") + '<div class="vs">OU</div>' + discHtml(b,"Opção 2","offered") + "</div>" +
             '<div class="big-choices">' +
             '<button type="button" class="btn" data-action="g-initial" data-color="' + a + '" ' + (pending?"disabled":"") +
               ' style="background:' + colorOf(a).hex + ";color:" + colorOf(a).texto + '">Escolho ' + esc(colorOf(a).nome) + "</button>" +
@@ -1389,9 +1462,16 @@
               ' style="background:' + colorOf(b).hex + ";color:" + colorOf(b).texto + '">Escolho ' + esc(colorOf(b).nome) + "</button></div>" +
             (pending ? '<p class="muted" style="text-align:center;margin-top:12px">Resposta enviada! Aguardando o anfitrião…</p>' : "");
         } else if (state.phase === "offer"){
-          html += '<p class="question">Sua cor: ' + esc(colorOf(state.currentColor).nome.toUpperCase()) +
-            "<br>Trocar pelo " + esc(colorOf(state.offeredColor).nome.toUpperCase()) + "?</p>" +
-            '<div class="versus">' + discHtml(state.currentColor,"Sua cor") + '<div class="vs">➜</div>' + discHtml(state.offeredColor,"Oferecido") + "</div>" +
+          // As DUAS cores, grandes e lado a lado: à esquerda a cor atual
+          // dele (anel dourado), à direita a cor oferecida (anel rosa).
+          html += '<p class="question">Trocar o ' + esc(colorOf(state.currentColor).nome.toUpperCase()) +
+            " pelo " + esc(colorOf(state.offeredColor).nome.toUpperCase()) + "?</p>" +
+            '<p class="muted" style="text-align:center;margin:0">Você está com o <b>' +
+            esc(colorOf(state.currentColor).nome.toUpperCase()) + "</b> e ofereceram o <b>" +
+            esc(colorOf(state.offeredColor).nome.toUpperCase()) + "</b>.</p>" +
+            '<div class="versus">' + discHtml(state.currentColor,"Sua cor atual","current") +
+            '<div class="vs" aria-hidden="true">➜</div>' +
+            discHtml(state.offeredColor,"Cor oferecida","offered") + "</div>" +
             '<p class="muted" style="text-align:center">A plateia tá gritando na call… escuta eles ou segue teu coração? 😏</p>' +
             '<div class="big-choices">' +
             '<button type="button" class="btn btn-green" data-action="g-trade" ' + (pending?"disabled":"") + ">Sim, troco</button>" +
