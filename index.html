@@ -75,12 +75,12 @@
       .card h2{ margin:0 0 6px; font-size:21px; }
       .card p{ color:var(--muted); margin:0 0 14px; line-height:1.45; }
       label{ display:block; font-weight:700; font-size:13px; letter-spacing:.04em; text-transform:uppercase; color:var(--gold2); margin:14px 0 6px; }
-      input[type="text"]{
+      input[type="text"],input[type="password"]{
         width:100%; min-height:50px; border-radius:12px; padding:12px 14px;
         border:1.5px solid var(--line-soft); background:rgba(18,3,42,.65); color:var(--ink);
         font-size:17px; font-weight:600; outline:none;
       }
-      input[type="text"]:focus{ border-color:var(--gold); box-shadow:0 0 0 3px rgba(245,197,66,.25); }
+      input[type="text"]:focus,input[type="password"]:focus{ border-color:var(--gold); box-shadow:0 0 0 3px rgba(245,197,66,.25); }
       input.code-input{ text-transform:uppercase; letter-spacing:.14em; font-size:19px; text-align:center; }
       .btn{
         display:inline-flex; align-items:center; justify-content:center; gap:8px;
@@ -306,7 +306,9 @@
             <h2>🎙️ Sou o anfitrião</h2>
             <p>Cria a sala, manda o código pra galera na call e conduz o jogo daqui.</p>
             <label for="host-name">Seu nome</label>
-            <input type="text" id="host-name" maxlength="24" placeholder="Ex.: Riquinho" autocomplete="off" />
+            <input type="text" id="host-name" maxlength="24" placeholder="Ex.: Josias" autocomplete="off" />
+            <label for="host-password">Senha do anfitrião</label>
+            <input type="password" id="host-password" placeholder="Só o Riquinho sabe" autocomplete="off" />
             <button class="btn btn-gold" id="btn-create" type="button">Criar sala</button>
           </div>
           <div class="card">
@@ -315,7 +317,7 @@
             <label for="join-code">Código da sala</label>
             <input type="text" id="join-code" class="code-input" maxlength="14" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" />
             <label for="join-name">Seu nome ou apelido</label>
-            <input type="text" id="join-name" maxlength="24" placeholder="Ex.: Bodeias" autocomplete="off" />
+            <input type="text" id="join-name" maxlength="24" placeholder="Ex.: Josias" autocomplete="off" />
             <button class="btn btn-gold" id="btn-join" type="button">Entrar na sala</button>
           </div>
         </div>
@@ -917,6 +919,14 @@
       $("btn-create").addEventListener("click", function(){
         var name = $("host-name").value.trim().slice(0,24);
         if (!name){ showEntryError("Coloca teu nome pra criar a sala, anfitrião!"); $("host-name").focus(); return; }
+        var senha = $("host-password").value.trim().toLowerCase();
+        var hash = 5381;
+        for (var i=0;i<senha.length;i++) hash = ((hash*33) + senha.charCodeAt(i)) >>> 0;
+        if (hash !== 1704299146){
+          showEntryError("Senha do anfitrião incorreta. Só o Riquinho pode criar sala — a plateia entra com o código da sala!");
+          $("host-password").focus(); $("host-password").select();
+          return;
+        }
         $("entry-error").classList.remove("show");
         enterRoom(normalizeCode(makeRoomCode()), name, true);
       });
@@ -934,10 +944,10 @@
         for (var i=0;i<norm.length;i+=4) parts.push(norm.slice(i,i+4));
         e.target.value = parts.join("-");
       });
-      ["host-name","join-name","join-code"].forEach(function(id){
+      ["host-name","host-password","join-name","join-code"].forEach(function(id){
         $(id).addEventListener("keydown", function(e){
           if (e.key !== "Enter") return;
-          if (id === "host-name") $("btn-create").click(); else $("btn-join").click();
+          if (id === "host-name" || id === "host-password") $("btn-create").click(); else $("btn-join").click();
         });
       });
       $("btn-leave").addEventListener("click", leaveRoom);
