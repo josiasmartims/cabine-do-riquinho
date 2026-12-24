@@ -477,26 +477,39 @@
         "Elogio forçado pra plateia",
         "Trocar a foto de capa por um dia"
       ];
-      // Participantes de teste: cada toque sorteia um nome aleatório
+      // Participantes de teste: cada toque sorteia um nome de gente
       // em inglês, diferente dos que já estão na sala — nunca duplica.
       var TEST_NAMES = [
-        "Golden Pineapple",
-        "Crazy Banana",
-        "Royal Chicken",
-        "Magic Sock",
-        "Flying Melon",
-        "Sleepy Squirrel",
-        "Dancing Potato",
-        "Invisible Bicycle",
-        "Broken Umbrella",
-        "Worcestershire Sauce",
-        "Sixth Sheep",
-        "Chrysanthemum Flower",
-        "Lucky Star",
-        "Diamond Broom",
-        "Secret Treasure",
-        "Singing Watermelon",
-        "Thoroughly Confused"
+        "James",
+        "Mary",
+        "John",
+        "Patricia",
+        "Robert",
+        "Jennifer",
+        "Michael",
+        "Linda",
+        "William",
+        "Elizabeth",
+        "David",
+        "Barbara",
+        "Richard",
+        "Susan",
+        "Joseph",
+        "Jessica",
+        "Thomas",
+        "Sarah",
+        "Charles",
+        "Karen",
+        "Daniel",
+        "Nancy",
+        "Matthew",
+        "Lisa",
+        "Anthony",
+        "Betty",
+        "Mark",
+        "Margaret",
+        "Donald",
+        "Sandra"
       ];
       var TOTAL_GANANCIOSOS = 5;
       var PIX_TOTAL_CENTS = 5000;
@@ -1678,10 +1691,10 @@
           }
           case "add-test": {
             var tid = "teste-"+makeId();
-            // Nome aleatório em inglês a cada toque: embaralha a lista
+            // Nome de gente em inglês a cada toque: embaralha a lista
             // e pega o primeiro que ainda não esteja na sala — nunca
             // duplica. Se a lista inteira já estiver na sala, sorteia
-            // de novo com número (Golden Pineapple 2, etc.).
+            // de novo com número (James 2, etc.).
             var usedNames = Object.keys(roster).map(function(id){
               return String(roster[id].name).toLowerCase();
             });
