@@ -96,6 +96,16 @@
       .btn-green{ background:linear-gradient(180deg,#4ade80,var(--green)); color:#052e12; box-shadow:0 6px 0 #14532d; }
       .btn-red{ background:linear-gradient(180deg,#f87171,var(--red)); color:#3d0606; box-shadow:0 6px 0 #7f1d1d; }
       .btn-magenta{ background:linear-gradient(180deg,#f06ad6,var(--magenta)); color:#3d0530; box-shadow:0 6px 0 #86146f; }
+      .entry-grid.invite-mode{ grid-template-columns:1fr; max-width:560px; margin-left:auto; margin-right:auto; }
+      input.code-input[readonly]{ color:var(--gold2); border-color:var(--line); letter-spacing:.3em; }
+      .other-code{ display:block; margin:12px auto 0; background:none; border:none; color:var(--faint); font-weight:700; font-size:14px; text-decoration:underline; min-height:40px; padding:6px 10px; }
+      .invite-box{ margin-top:14px; background:linear-gradient(180deg,rgba(245,197,66,.18),rgba(245,197,66,.06)); border:1.5px dashed var(--line); border-radius:16px; padding:15px 16px; }
+      .invite-box h2{ margin:0 0 4px; font-size:18px; }
+      .invite-box p{ margin:0 0 10px; color:var(--muted); line-height:1.45; font-size:14.5px; }
+      .invite-link{ background:rgba(18,3,42,.65); border:1px solid var(--line-soft); border-radius:11px; padding:11px 13px; font-weight:700; font-size:14.5px; color:var(--gold2); overflow-wrap:anywhere; user-select:all; -webkit-user-select:all; }
+      .invite-btns{ display:flex; flex-wrap:wrap; gap:9px; margin-top:11px; }
+      .invite-btns .btn{ flex:1 1 160px; }
+      .btn-share{ background:linear-gradient(180deg,var(--gold2),var(--gold)); color:#3a2400; box-shadow:0 5px 0 var(--gold-dark); text-transform:uppercase; }
       .error{ display:none; margin-top:14px; background:rgba(239,68,68,.16); border:1px solid rgba(239,68,68,.6); color:#fecaca; border-radius:12px; padding:12px 14px; font-weight:600; line-height:1.4; }
       .error.show{ display:block; }
       .how{ margin-top:16px; }
@@ -301,31 +311,32 @@
 
       <!-- ENTRADA -->
       <section id="entry">
-        <div class="entry-grid">
-          <div class="card">
+        <div class="entry-grid" id="entry-grid">
+          <div class="card" id="host-card">
             <h2>🎙️ Sou o anfitrião</h2>
-            <p>Cria a sala, manda o código pra galera na call e conduz o jogo daqui.</p>
+            <p>Cria a sala, compartilha o link pra galera entrar direto na plateia e conduz o jogo daqui.</p>
             <label for="host-name">Seu nome</label>
             <input type="text" id="host-name" maxlength="24" placeholder="Ex.: Josias" autocomplete="off" />
             <label for="host-password">Senha do anfitrião</label>
             <input type="password" id="host-password" placeholder="Só o Riquinho sabe" autocomplete="off" />
             <button class="btn btn-gold" id="btn-create" type="button">Criar sala</button>
           </div>
-          <div class="card">
-            <h2>🍿 Vim pra plateia</h2>
-            <p>Todo mundo entra como plateia. Se o anfitrião te escolher, você vira o Ganancioso da vez!</p>
+          <div class="card" id="join-card">
+            <h2 id="join-title">🍿 Vim pra plateia</h2>
+            <p id="join-desc">Todo mundo entra como plateia. Se o anfitrião te escolher, você vira o Ganancioso da vez!</p>
             <label for="join-code">Código da sala</label>
-            <input type="text" id="join-code" class="code-input" maxlength="14" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" />
+            <input type="text" id="join-code" class="code-input" maxlength="6" placeholder="XXXXXX" autocomplete="off" autocapitalize="characters" />
             <label for="join-name">Seu nome ou apelido</label>
             <input type="text" id="join-name" maxlength="24" placeholder="Ex.: Josias" autocomplete="off" />
             <button class="btn btn-gold" id="btn-join" type="button">Entrar na sala</button>
+            <button class="other-code hidden" id="btn-other-code" type="button">Não é essa sala? Digitar outro código</button>
           </div>
         </div>
         <div class="error" id="entry-error" role="alert"></div>
-        <div class="card how">
+        <div class="card how" id="how-card">
           <h2>Como funciona</h2>
           <ol>
-            <li>O anfitrião cria a sala e passa o <b>código</b> pra galera entrar pelo celular, sem sair da call.</li>
+            <li>O anfitrião cria a sala e manda o <b>link de convite</b> pra galera: quem abre só coloca o nome e já entra na plateia pelo celular, sem sair da call. O código da sala tem só <b>6 letras e números</b>, pra quem preferir digitar.</li>
             <li>A plateia escolhe <b>5 prêmios bons</b> (incluindo o Pix) e <b>5 ruins</b>. Tudo é embaralhado atrás de <b>10 cores</b>.</li>
             <li>O <b>Ganancioso</b> não vê prêmio nenhum: só ouve <b>“trocar o roxo pelo azul?”</b> e responde sim ou não.</li>
             <li>A plateia vê qual prêmio está atrás de cada cor e grita <b>“troca!”</b> ou <b>“não troca!”</b> — sem falar o nome do prêmio!</li>
@@ -346,6 +357,16 @@
           <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap">
             <span class="pill" id="conn-pill"><span class="dot"></span><span id="conn-text">Conectando…</span></span>
             <button class="btn btn-ghost btn-small" id="btn-leave" type="button">Sair</button>
+          </div>
+        </div>
+
+        <div class="invite-box hidden" id="invite-box">
+          <h2>🔗 Link pra plateia entrar direto</h2>
+          <p>Manda esse link pra galera: quem abrir só coloca o nome e já cai na plateia dessa sala, sem digitar código.</p>
+          <div class="invite-link" id="invite-link-text"></div>
+          <div class="invite-btns">
+            <button class="btn btn-share" id="btn-share-link" type="button">Compartilhar link</button>
+            <button class="btn btn-ghost" id="btn-copy-link" type="button">Copiar link</button>
           </div>
         </div>
 
@@ -427,8 +448,8 @@
       var myId = makeId();
       var myName = "";
       var isHost = false;
-      var roomCode = "";        // formatado XXXX-XXXX-XXXX
-      var roomKey = "";         // sem hífens, minúsculo (vai pro tópico)
+      var roomCode = "";        // 6 letras/números, ex.: K7M2PX
+      var roomKey = "";         // minúsculo (vai pro tópico)
       var client = null;
       var connected = false;
       var state = null;         // estado do jogo (anfitrião é a fonte da verdade)
@@ -457,20 +478,34 @@
         else for (var i=0;i<a.length;i++) a[i] = Math.floor(Math.random()*256);
         return Array.prototype.map.call(a, function(b){ return ("0"+b.toString(16)).slice(-2); }).join("");
       }
+      // Código da sala: exatamente 6 caracteres, fáceis de digitar e de
+      // falar na call — sem O/0, I/1 nem L, pra ninguém confundir.
+      var CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+      var CODE_LENGTH = 6;
+      // Endereço público do jogo: é pra ele que o link de convite aponta,
+      // pra galera abrir direto na sala (sala conectada pelo mesmo código).
+      var PUBLIC_GAME_URL = "https://josiasmartims.github.io/cabine-do-riquinho/";
       function makeRoomCode(){
-        var alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
         var out = "";
-        var a = new Uint8Array(12);
+        var a = new Uint8Array(CODE_LENGTH);
         if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(a);
         else for (var i=0;i<a.length;i++) a[i] = Math.floor(Math.random()*256);
-        for (var j=0;j<12;j++) out += alphabet[a[j] % alphabet.length];
-        return out.slice(0,4)+"-"+out.slice(4,8)+"-"+out.slice(8,12);
+        for (var j=0;j<CODE_LENGTH;j++) out += CODE_ALPHABET[a[j] % CODE_ALPHABET.length];
+        return out;
+      }
+      function inviteLink(){
+        return PUBLIC_GAME_URL + "?sala=" + roomCode;
+      }
+      function isValidCode(norm){
+        if (!norm || norm.length !== CODE_LENGTH) return false;
+        for (var i=0;i<norm.length;i++) if (CODE_ALPHABET.indexOf(norm[i]) < 0) return false;
+        return true;
       }
       function normalizeCode(raw){
         return String(raw||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
       }
       function formatCode(norm){
-        return norm.slice(0,4)+"-"+norm.slice(4,8)+"-"+norm.slice(8,12);
+        return norm.slice(0,CODE_LENGTH);
       }
       function shuffle(arr){
         var a = arr.slice();
@@ -892,6 +927,8 @@
         $("entry").classList.add("hidden");
         $("room").classList.remove("hidden");
         $("room-code").textContent = roomCode;
+        $("invite-link-text").textContent = inviteLink();
+        $("invite-box").classList.toggle("hidden", !isHost);
         render();
         window.scrollTo(0,0);
       }
@@ -933,16 +970,13 @@
       $("btn-join").addEventListener("click", function(){
         var code = normalizeCode($("join-code").value);
         var name = $("join-name").value.trim().slice(0,24);
-        if (code.length !== 12){ showEntryError("O código da sala tem 12 letras e números (XXXX-XXXX-XXXX). Confere com o anfitrião!"); $("join-code").focus(); return; }
+        if (!isValidCode(code)){ showEntryError("O código da sala tem só 6 letras e números. Confere com o anfitrião — ou abre o link de convite que ele mandou!"); $("join-code").focus(); return; }
         if (!name){ showEntryError("Coloca teu nome ou apelido pra plateia te conhecer!"); $("join-name").focus(); return; }
         $("entry-error").classList.remove("show");
         enterRoom(code, name, false);
       });
       $("join-code").addEventListener("input", function(e){
-        var norm = normalizeCode(e.target.value).slice(0,12);
-        var parts = [];
-        for (var i=0;i<norm.length;i+=4) parts.push(norm.slice(i,i+4));
-        e.target.value = parts.join("-");
+        e.target.value = normalizeCode(e.target.value).slice(0,CODE_LENGTH);
       });
       ["host-name","host-password","join-name","join-code"].forEach(function(id){
         $(id).addEventListener("keydown", function(e){
@@ -951,20 +985,97 @@
         });
       });
       $("btn-leave").addEventListener("click", leaveRoom);
-      $("btn-copy").addEventListener("click", function(){
-        var btn = this;
-        var text = roomCode;
-        function done(){ btn.textContent = "Código copiado! ✓"; setTimeout(function(){ btn.textContent = "Copiar código"; }, 2200); }
-        if (navigator.clipboard && navigator.clipboard.writeText){
-          navigator.clipboard.writeText(text).then(done, function(){ fallback(); });
-        } else fallback();
+      function copyText(text, btn, doneLabel){
+        var original = btn.textContent;
+        function done(){ btn.textContent = doneLabel; setTimeout(function(){ btn.textContent = original; }, 2200); }
         function fallback(){
           var ta = document.createElement("textarea");
           ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
           document.body.appendChild(ta); ta.select();
-          try { document.execCommand("copy"); done(); } catch(e){ btn.textContent = roomCode; }
+          try { document.execCommand("copy"); done(); } catch(e){ btn.textContent = text; }
           document.body.removeChild(ta);
         }
+        if (navigator.clipboard && navigator.clipboard.writeText){
+          navigator.clipboard.writeText(text).then(done, fallback);
+        } else fallback();
+      }
+      $("btn-copy").addEventListener("click", function(){
+        copyText(roomCode, this, "Código copiado! ✓");
+      });
+      $("btn-copy-link").addEventListener("click", function(){
+        copyText(inviteLink(), this, "Link copiado! ✓");
+      });
+      $("btn-share-link").addEventListener("click", function(){
+        var btn = this;
+        var text = "🍿 Entra na plateia da Cabine do Riquinho! Só colocar teu nome e já cai na sala " + roomCode + ":";
+        if (navigator.share){
+          navigator.share({ title:"Cabine do Riquinho", text:text, url:inviteLink() }).catch(function(err){
+            if (!err || err.name !== "AbortError") copyText(text + " " + inviteLink(), btn, "Link copiado! ✓");
+          });
+        } else {
+          copyText(text + " " + inviteLink(), btn, "Link copiado! ✓");
+        }
+      });
+
+      /* ---------- entrada direta pelo link de convite ---------- */
+      // Link compartilhado pelo anfitrião: .../?sala=XXXXXX (também aceita
+      // #sala=XXXXXX ou #XXXXXX). Quem abre cai direto no cartão da
+      // plateia, com o código já preenchido: só colocar o nome e entrar.
+      function codeFromUrl(){
+        var candidates = [];
+        try {
+          var params = new URLSearchParams(window.location.search || "");
+          ["sala","code","codigo","room"].forEach(function(k){
+            if (params.get(k)) candidates.push(params.get(k));
+          });
+        } catch(e){}
+        var hash = String(window.location.hash || "").replace(/^#\/?/, "");
+        if (hash){
+          if (hash.indexOf("=") >= 0){
+            try {
+              var hp = new URLSearchParams(hash);
+              ["sala","code","codigo","room"].forEach(function(k){
+                if (hp.get(k)) candidates.push(hp.get(k));
+              });
+            } catch(e){}
+          } else candidates.push(hash);
+        }
+        for (var i=0;i<candidates.length;i++){
+          var norm = normalizeCode(candidates[i]);
+          if (isValidCode(norm)) return norm;
+        }
+        return "";
+      }
+      (function initInviteLink(){
+        var code = codeFromUrl();
+        if (!code) return;
+        $("entry-grid").classList.add("invite-mode");
+        $("host-card").classList.add("hidden");
+        $("how-card").classList.add("hidden");
+        $("join-title").textContent = "🍿 Você foi convidado pra plateia!";
+        $("join-desc").textContent = "A sala " + code + " já tá te esperando. Só coloca teu nome ou apelido e entra — se o anfitrião te escolher, você vira o Ganancioso da vez!";
+        var codeInput = $("join-code");
+        codeInput.value = code;
+        codeInput.readOnly = true;
+        $("btn-join").textContent = "Entrar na plateia";
+        $("btn-other-code").classList.remove("hidden");
+        setTimeout(function(){
+          $("join-card").scrollIntoView({ block:"center" });
+          $("join-name").focus({ preventScroll:true });
+        }, 60);
+      })();
+      $("btn-other-code").addEventListener("click", function(){
+        $("entry-grid").classList.remove("invite-mode");
+        $("host-card").classList.remove("hidden");
+        $("how-card").classList.remove("hidden");
+        $("join-title").textContent = "🍿 Vim pra plateia";
+        $("join-desc").textContent = "Todo mundo entra como plateia. Se o anfitrião te escolher, você vira o Ganancioso da vez!";
+        var codeInput = $("join-code");
+        codeInput.readOnly = false;
+        $("btn-join").textContent = "Entrar na sala";
+        this.classList.add("hidden");
+        codeInput.focus();
+        codeInput.select();
       });
 
       /* ================= render ================= */
