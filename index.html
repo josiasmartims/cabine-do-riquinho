@@ -160,6 +160,9 @@
         border-radius:999px; padding:7px 12px 7px 10px; font-weight:700; font-size:15px;
       }
       .presence-chip .dot{ width:10px; height:10px; border-radius:50%; background:var(--green); box-shadow:0 0 8px var(--green); flex:none; }
+      .presence-chip .dot.stale{ background:#f59e0b; box-shadow:0 0 8px #f59e0b; }
+      .presence-chip.is-stale,.person.is-stale{ opacity:.72; }
+      .badge.reconectando{ background:rgba(245,158,11,.28); color:#fcd34d; }
       .presence-chip .who{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .presence-chip.is-host{ border-color:var(--line); }
       .presence-chip.is-ganancioso{ border-color:var(--magenta); background:rgba(233,53,193,.16); }
@@ -345,6 +348,14 @@
 
       <!-- ENTRADA -->
       <section id="entry">
+        <div class="invite-box hidden" id="resume-box">
+          <h2>↩️ Você já estava numa sala</h2>
+          <p id="resume-desc"></p>
+          <div class="invite-btns">
+            <button class="btn btn-share" id="btn-resume" type="button">Voltar pra minha sala</button>
+            <button class="btn btn-ghost" id="btn-forget-session" type="button">Esquecer essa sala</button>
+          </div>
+        </div>
         <div class="entry-grid" id="entry-grid">
           <div class="card" id="host-card">
             <h2>🎙️ Sou o anfitrião</h2>
@@ -364,6 +375,7 @@
             <input type="text" id="join-name" maxlength="24" placeholder="Ex.: Josias" autocomplete="off" />
             <button class="btn btn-gold" id="btn-join" type="button">Entrar na sala</button>
             <button class="other-code hidden" id="btn-other-code" type="button">Não é essa sala? Digitar outro código</button>
+            <button class="other-code hidden" id="btn-host-return" type="button">Sou o anfitrião e saí — voltar pra conduzir essa sala</button>
           </div>
         </div>
         <div class="error" id="entry-error" role="alert"></div>
@@ -390,6 +402,7 @@
           </div>
           <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap">
             <span class="pill" id="conn-pill"><span class="dot"></span><span id="conn-text">Conectando…</span></span>
+            <button class="btn btn-ghost btn-small hidden" id="btn-reconnect" type="button">Reconectar</button>
             <button class="btn btn-ghost btn-small" id="btn-leave" type="button">Sair</button>
           </div>
         </div>
@@ -421,6 +434,7 @@
           <summary>📜 Regras da Cabine</summary>
           <ul>
             <li>São <b>5 Gananciosos</b> por edição, um de cada vez, escolhidos pelo anfitrião.</li>
+            <li>Saiu pro WhatsApp e voltou? <b>Não precisa entrar de novo</b>: o jogo guarda tua sala, teu nome e teu papel no celular e reconecta sozinho, exatamente onde você estava — vale pro anfitrião, pra plateia e pro Ganancioso.</li>
             <li>Cada Ganancioso tem <b>10 prêmios</b> escondidos atrás das cores: 5 bons (incluindo o Pix) e 5 ruins, escolhidos pela plateia e embaralhados.</li>
             <li>Ele escolhe entre duas cores e depois decide, cor por cor, se troca ou fica. A cor decidida fica cinza na tela da plateia.</li>
             <li>Ninguém fala o nome do prêmio na call — só a cor! Quem entregar o jogo perde a vez no sorteio.</li>
@@ -520,8 +534,11 @@
       var isHost = false;
       var roomCode = "";        // 6 letras/números, ex.: K7M2PX
       var roomKey = "";         // minúsculo (vai pro tópico)
-      var client = null;
-      var connected = false;
+      // Duas conexões ao mesmo tempo (principal + reserva): se uma
+      // cair ou travar ao voltar de outro app, a outra mantém a sala
+      // viva e a tela sincronizada, sem ninguém perceber.
+      var clients = [];         // [{c, broker, connected, downSince}]
+      var connected = false;    // pelo menos uma conexão viva
       var state = null;         // estado do jogo (anfitrião é a fonte da verdade)
       var roster = {};          // id -> {id,name,host,ts,test}
       var customPrizeText = "";
@@ -536,6 +553,22 @@
       var lastPhase = "";
       var heartbeatTimer = null;
       var pruneTimer = null;
+      var disconnectedSince = 0;  // quando ficou sem nenhuma conexão (0 = ao vivo)
+      var hiddenAt = 0;           // quando saiu do site/app
+      var lastForceAt = 0;        // última reconexão forçada
+      var mqttLoading = false;    // recarregando a biblioteca de conexão
+      // Conexão principal + reserva ligadas juntas; a terceira entra
+      // se uma das duas ficar fora do ar por muito tempo.
+      var BROKERS = [
+        "wss://broker.hivemq.com:8884/mqtt",
+        "wss://broker.emqx.io:8084/mqtt",
+        "wss://test.mosquitto.org:8081/mqtt"
+      ];
+      var brokerOffset = 0;
+      var reclaiming = false;       // anfitrião voltando pra sala já criada
+      var reclaimCode = "";         // código da sala pra reassumir
+      var reclaimTimer = null;
+      var savedSessionForResume = null; // sessão guardada aguardando toque (link de outra sala)
 
       /* ================= utilidades ================= */
       function $(id){ return document.getElementById(id); }
@@ -637,6 +670,70 @@
         s.decisionSeq++;
       }
 
+      /* ================= sessão guardada no celular =================
+         Quem sai pro WhatsApp e volta (ou o navegador recarrega a
+         página em segundo plano) reassume sozinho: mesmo id, nome,
+         papel, sala, rodada, oferta atual e decisão pendente — sem
+         digitar nada de novo. Vale pra anfitrião, plateia e
+         Ganancioso. A sessão expira 8h depois da última atividade
+         e some na hora quando a pessoa sai de propósito. */
+      var SESSION_KEY = "cabine-do-riquinho-sessao-v1";
+      var SESSION_MAX_AGE = 8 * 60 * 60 * 1000;
+      function snapshotForLocal(){
+        if (!state) return null;
+        var copy = JSON.parse(JSON.stringify(state));
+        if (!isHost && copy.phase !== "revealed" && copy.phase !== "edition-end"){
+          // Nunca guarda prêmio escondido no celular de quem não é
+          // anfitrião: se essa pessoa virar o Ganancioso enquanto
+          // estiver fora, nada vaza. Ao reconectar, o estado ao vivo
+          // repõe os prêmios pra plateia em segundos.
+          copy.board = (copy.board || []).map(function(cell){
+            return { color:cell.color, prize:"", kind:"" };
+          });
+          copy.revealedPrize = ""; copy.revealedKind = ""; copy.pixWonCents = 0;
+        }
+        return copy;
+      }
+      function saveSession(){
+        if (!roomCode || !myName) return;
+        if (state && state.phase === "closed") return; // sala encerrada não reassume
+        try {
+          localStorage.setItem(SESSION_KEY, JSON.stringify({
+            v:1, myId:myId, name:myName, roomCode:roomCode, isHost:isHost,
+            pendingDecision:pendingDecision,
+            state:snapshotForLocal(),
+            tests:Object.keys(roster).map(function(id){ return roster[id]; })
+              .filter(function(p){ return p.test; }),
+            savedAt:Date.now()
+          }));
+        } catch(e){}
+      }
+      function clearSession(){
+        savedSessionForResume = null;
+        try { localStorage.removeItem(SESSION_KEY); } catch(e){}
+      }
+      function loadSession(){
+        var raw = null;
+        try { raw = localStorage.getItem(SESSION_KEY); } catch(e){}
+        if (!raw) return null;
+        var s = null;
+        try { s = JSON.parse(raw); } catch(e){}
+        if (!s || s.v !== 1 || !s.myId || !s.name || !isValidCode(normalizeCode(s.roomCode))){
+          clearSession();
+          return null;
+        }
+        if (!s.savedAt || Date.now() - s.savedAt > SESSION_MAX_AGE){
+          // Expirou: não reassume sozinho, mas devolve o nome pra
+          // pré-preencher a entrada.
+          clearSession();
+          return { expired:true, name:String(s.name).slice(0,24) };
+        }
+        s.roomCode = normalizeCode(s.roomCode);
+        s.name = String(s.name).slice(0,24);
+        s.isHost = !!s.isHost;
+        return s;
+      }
+
       /* ================= MQTT ================= */
       function baseTopic(){ return "floodgames/cabine-do-riquinho/v1/sala-"+roomKey; }
       function stateTopic(){ return baseTopic()+"/estado"; }
@@ -667,124 +764,306 @@
       // só é aplicada uma vez por oferta.
       function decisionTopic(){ return baseTopic()+"/decisao"; }
 
-      function connect(){
-        if (typeof mqtt === "undefined"){
-          showEntryError("Não consegui carregar a conexão do jogo. Confere tua internet e recarrega a página.");
-          return false;
+      function anyConnected(){
+        return clients.some(function(e){ return e.connected && e.c.connected; });
+      }
+      function updateConnStatus(){
+        connected = anyConnected();
+        if (connected){
+          disconnectedSince = 0;
+          setConn("live");
+        } else {
+          if (!disconnectedSince) disconnectedSince = Date.now();
+          setConn("down");
         }
-        setConn("connecting");
-        client = mqtt.connect("wss://broker.hivemq.com:8884/mqtt", {
-          clientId: "cabine-"+myId,
+      }
+      // Publica nas duas conexões: o estado retido fica guardado nos
+      // dois servidores, então quem voltar por qualquer caminho
+      // recupera a sala exatamente como estava.
+      function publishAll(topic, payload, opts){
+        clients.forEach(function(e){
+          try { e.c.publish(topic, payload, opts); } catch(err){}
+        });
+      }
+      function publishConnected(topic, payload, opts){
+        clients.forEach(function(e){
+          if (e.connected && e.c.connected){
+            try { e.c.publish(topic, payload, opts); } catch(err){}
+          }
+        });
+      }
+      function subscribeAll(topic){
+        clients.forEach(function(e){
+          try { e.c.subscribe(topic, { qos:1 }); } catch(err){}
+        });
+      }
+      function unsubscribeAll(topic){
+        clients.forEach(function(e){
+          try { e.c.unsubscribe(topic); } catch(err){}
+        });
+      }
+      function desiredTopics(){
+        var topics = [onFilteredChannel ? gananciosoTopic() : stateTopic(),
+                      baseTopic() + "/presenca/+"];
+        if (isHost){
+          topics.push(actionTopic());
+          topics.push(decisionTopic());
+        }
+        return topics;
+      }
+      function stopClient(entry, force){
+        var i = clients.indexOf(entry);
+        if (i >= 0) clients.splice(i, 1);
+        entry.connected = false;
+        try { if (entry.c.removeAllListeners) entry.c.removeAllListeners(); } catch(e){}
+        // Saída limpa (force=false) não dispara o aviso de queda:
+        // a presença retida continua valendo até a nova conexão
+        // publicar a presença fresca com o mesmo id.
+        try { entry.c.end(!!force); } catch(e){}
+      }
+      function stopAllClients(force){
+        clients.slice().forEach(function(e){ stopClient(e, force); });
+        connected = false;
+      }
+      function startClient(broker){
+        // clientId novo a cada conexão: reaproveitar o mesmo fazia a
+        // conexão antiga derrubar a nova ao voltar pro site. A
+        // identidade da pessoa é o myId da sessão, não o clientId.
+        var c = mqtt.connect(broker, {
+          clientId: "cabine-"+myId+"-"+makeId().slice(0,6),
           clean: true,
           reconnectPeriod: 2000,
-          connectTimeout: 12000,
+          connectTimeout: 10000,
           keepalive: 30,
           will: { topic: presenceTopic(myId), payload: "", qos: 1, retain: true }
         });
-        client.on("connect", function(){
-          connected = true;
-          setConn("live");
-          client.subscribe(onFilteredChannel ? gananciosoTopic() : stateTopic(), { qos:1 });
-          client.subscribe(baseTopic()+"/presenca/+", { qos:1 });
-          if (isHost){
-            client.subscribe(actionTopic(), { qos:1 });
-            // Recebe a decisão retida do Ganancioso, mesmo que ele tenha
-            // respondido enquanto o anfitrião estava fora do app.
-            client.subscribe(decisionTopic(), { qos:1 });
-          }
+        var entry = { c:c, broker:broker, connected:false, downSince:Date.now() };
+        clients.push(entry);
+        c.on("connect", function(){
+          if (clients.indexOf(entry) < 0) return;
+          entry.connected = true;
+          entry.downSince = 0;
+          updateConnStatus();
+          desiredTopics().forEach(function(t){ c.subscribe(t, { qos:1 }); });
           publishPresence();
-          if (isHost) publishState();
-          else {
-            client.publish(actionTopic(), JSON.stringify({ type:"hello", id:myId, name:myName }), { qos:1 });
+          if (isHost){
+            // Reassumindo: espera o estado retido chegar pra não
+            // sobrescrever uma rodada mais nova com a cópia local;
+            // o finalize publica o estado certo em seguida.
+            if (reclaiming) scheduleReclaimCheck();
+            else if (state) publishState();
+          } else {
+            try { c.publish(actionTopic(), JSON.stringify({ type:"hello", id:myId, name:myName }), { qos:1 }); } catch(e){}
             publishPendingDecision(); // reenvia a resposta guardada, se houver
           }
           render();
         });
-        client.on("reconnect", function(){ connected=false; setConn("connecting"); });
-        client.on("offline", function(){ connected=false; setConn("down"); });
-        client.on("close", function(){ if (client){ connected=false; setConn("down"); } });
-        client.on("error", function(){ setConn("down"); });
-        client.on("message", function(topic, payload){
-          var text = payload.toString();
-          if (topic === stateTopic() || topic === gananciosoTopic()){
-            if (isHost || !text) return;
-            try {
-              var incoming = JSON.parse(text);
-              if (incoming && incoming.v === 1){
-                if (!pinnedHostId) pinnedHostId = incoming.hostId;
-                if (incoming.hostId !== pinnedHostId) return; // estado de outro "anfitrião": ignora
-                if (!Array.isArray(incoming.roundHistory)) incoming.roundHistory = [];
-                state = incoming;
-                // Confirmação da minha decisão: o seq avançou, então o
-                // anfitrião registrou e já avançou pra próxima oferta.
-                if (pendingDecision && incoming.decisionSeq !== pendingDecision.seq){
-                  pendingDecision = null;
-                  pendingSeq = -1;
-                }
-                syncChannel();
-                render();
-              }
-            } catch(e){}
-          } else if (topic.indexOf(baseTopic()+"/presenca/") === 0){
-            var pid = topic.split("/").pop();
-            if (!text){ delete roster[pid]; renderRosterOnly(); return; }
-            try {
-              var p = JSON.parse(text);
-              if (p && p.id && p.name){
-                var before = rosterSignature();
-                roster[p.id] = p;
-                if (rosterSignature() !== before) render();
-              }
-            } catch(e){}
-          } else if ((topic === actionTopic() || topic === decisionTopic()) && isHost){
-            if (!text) return;
-            try { handleAction(JSON.parse(text)); } catch(e){}
-          }
+        function markDown(){
+          if (clients.indexOf(entry) < 0) return;
+          if (entry.connected || !entry.downSince) entry.downSince = Date.now();
+          entry.connected = false;
+          updateConnStatus();
+          render();
+        }
+        c.on("reconnect", function(){
+          if (clients.indexOf(entry) < 0) return;
+          entry.connected = false;
+          if (!entry.downSince) entry.downSince = Date.now();
+          if (!anyConnected()) setConn("connecting");
         });
+        c.on("offline", markDown);
+        c.on("close", markDown);
+        c.on("error", function(){ if (!c.connected) markDown(); });
+        c.on("message", function(topic, payload){
+          if (clients.indexOf(entry) < 0) return;
+          handleMessage(topic, payload.toString());
+        });
+        return entry;
+      }
+      function handleMessage(topic, text){
+        if (topic === stateTopic() || topic === gananciosoTopic()){
+          if (!text) return;
+          var incoming = null;
+          try { incoming = JSON.parse(text); } catch(e){}
+          if (!incoming || incoming.v !== 1) return;
+          if (!Array.isArray(incoming.roundHistory)) incoming.roundHistory = [];
+          // Anfitrião voltando pra sala: adota o estado retido se ele
+          // for mais novo que a cópia guardada no celular, e reassume
+          // sem perder rodada, prêmios, cores decididas nem histórico.
+          if (isHost){
+            if (reclaiming && (!state || (incoming.updatedAt || 0) > (state.updatedAt || 0))){
+              state = incoming;
+              state.hostId = myId;
+              state.hostName = myName;
+              if (state.phase === "closed") clearSession();
+              saveSession();
+              render();
+            }
+            return;
+          }
+          // Cópia antiga (ex.: fila da conexão reserva) nunca volta
+          // o jogo pra trás; duplicada da outra conexão é ignorada.
+          // Exceção: a cópia guardada no celular vem sem os prêmios
+          // escondidos, então a mesma versão ao vivo repõe o tabuleiro.
+          if (state && (incoming.updatedAt || 0) < (state.updatedAt || 0)) return;
+          if (state && (incoming.updatedAt || 0) === (state.updatedAt || 0)){
+            var localStripped = (state.board || []).some(function(c){ return !c.prize; });
+            var incomingFull = (incoming.board || []).some(function(c){ return !!c.prize; });
+            if (!(localStripped && incomingFull)) return;
+          }
+          pinnedHostId = incoming.hostId;
+          // Se eu sou o Ganancioso, nenhum prêmio escondido entra na
+          // minha tela — nem se a mensagem vier pelo canal completo
+          // antes da troca de canal terminar.
+          state = incoming.gananciosoId === myId ? filteredState(incoming) : incoming;
+          if (state.phase === "closed") clearSession();
+          // Confirmação da minha decisão: o seq avançou, então o
+          // anfitrião registrou e já avançou pra próxima oferta.
+          if (pendingDecision && incoming.decisionSeq !== pendingDecision.seq){
+            pendingDecision = null;
+            pendingSeq = -1;
+          }
+          syncChannel();
+          saveSession();
+          render();
+        } else if (topic.indexOf(baseTopic()+"/presenca/") === 0){
+          var pid = topic.split("/").pop();
+          if (!text){
+            // Caiu/saiu do app (ex.: foi responder no WhatsApp): não
+            // some na hora — fica como "reconectando" e volta ao
+            // normal sozinho quando retornar, com o mesmo id.
+            if (roster[pid] && pid !== myId && !roster[pid].staleSince){
+              roster[pid].staleSince = Date.now();
+              render();
+            }
+            return;
+          }
+          try {
+            var p = JSON.parse(text);
+            if (p && p.left){ delete roster[pid]; render(); return; }
+            if (p && p.id && p.name){
+              var before = rosterSignature();
+              roster[p.id] = p;
+              if (rosterSignature() !== before) render();
+            }
+          } catch(e){}
+        } else if ((topic === actionTopic() || topic === decisionTopic()) && isHost){
+          if (!text) return;
+          try { handleAction(JSON.parse(text)); } catch(e){}
+        }
+      }
+      function scheduleReclaimCheck(){
+        clearTimeout(reclaimTimer);
+        reclaimTimer = setTimeout(function(){
+          if (!reclaiming || !isHost) return;
+          if (state){
+            reclaiming = false;
+            if (state.phase !== "closed") publishState();
+            render();
+          } else if (anyConnected()){
+            // Conectou e nenhum estado retido chegou: a sala não
+            // existia mais, então começa uma do zero com o mesmo código.
+            reclaiming = false;
+            state = freshState(roomCode, myId, myName);
+            publishState();
+            render();
+          } else {
+            scheduleReclaimCheck(); // ainda sem conexão: espera mais
+          }
+        }, state ? 2500 : 7000);
+      }
+      function connect(){
+        if (!disconnectedSince) disconnectedSince = Date.now();
+        setConn("connecting");
+        if (typeof mqtt === "undefined"){
+          // A biblioteca de conexão não carregou (internet oscilou ao
+          // abrir): recarrega ela sozinho e conecta em seguida, sem
+          // precisar sair e entrar de novo no site.
+          setConn("down");
+          if (!mqttLoading){
+            mqttLoading = true;
+            var s = document.createElement("script");
+            s.src = "https://cdnjs.cloudflare.com/ajax/libs/mqtt/5.10.1/mqtt.min.js?retry=" + Date.now();
+            s.onload = function(){
+              mqttLoading = false;
+              if (roomCode && !$("room").classList.contains("hidden")) connect();
+            };
+            s.onerror = function(){
+              mqttLoading = false;
+              setConn("down");
+              showEntryError("Não consegui carregar a conexão do jogo. Confere tua internet e toca em Reconectar.");
+            };
+            document.head.appendChild(s);
+          }
+          return false;
+        }
+        if (!clients.length){
+          startClient(BROKERS[brokerOffset % BROKERS.length]);
+          startClient(BROKERS[(brokerOffset + 1) % BROKERS.length]);
+        }
         clearInterval(heartbeatTimer);
-        heartbeatTimer = setInterval(function(){ if (connected) publishPresence(); }, 10000);
+        heartbeatTimer = setInterval(function(){
+          if (anyConnected()){
+            publishPresence();
+            // Anfitrião republica o estado (sem mudar nada) pra
+            // curar qualquer cópia retida desatualizada nos dois
+            // servidores; quem recebe a mesma versão ignora.
+            if (isHost && state && !reclaiming && state.phase !== "closed"){
+              publishConnected(stateTopic(), JSON.stringify(state), { qos:1, retain:true });
+              publishConnected(gananciosoTopic(), JSON.stringify(filteredState(state)), { qos:1, retain:true });
+            }
+          }
+          saveSession(); // mantém a sessão viva enquanto joga
+        }, 10000);
         clearInterval(pruneTimer);
         pruneTimer = setInterval(function(){
           // Captura os ids ANTES de podar, sem passar por rosterList()
           // (que já poda): assim a queda de alguém por timeout é
           // detectada e a lista de presença atualiza na tela.
-          var beforeIds = Object.keys(roster).sort().join("|");
+          var beforeIds = Object.keys(roster).sort().map(function(id){
+            return id + ":" + (isStale(roster[id]) ? 1 : 0);
+          }).join("|");
           pruneRoster();
-          var afterIds = Object.keys(roster).sort().join("|");
+          var afterIds = Object.keys(roster).sort().map(function(id){
+            return id + ":" + (isStale(roster[id]) ? 1 : 0);
+          }).join("|");
           if (afterIds !== beforeIds) render();
-          if (!state && !isHost) render(); // atualiza o aviso de "procurando a sala"
-        }, 15000);
+          if (!state) render(); // atualiza o aviso de "procurando a sala"
+        }, 5000);
         return true;
       }
       function publishPresence(){
-        if (!client || !connected) return;
+        if (!clients.length) return;
         var me = { id:myId, name:myName, host:isHost, ts:Date.now() };
         roster[myId] = me;
-        client.publish(presenceTopic(myId), JSON.stringify(me), { qos:1, retain:true });
+        publishConnected(presenceTopic(myId), JSON.stringify(me), { qos:1, retain:true });
       }
       function publishState(){
         if (!isHost || !state) return;
-        state.updatedAt = Date.now();
-        if (client && connected){
-          client.publish(stateTopic(), JSON.stringify(state), { qos:1, retain:true });
-          client.publish(gananciosoTopic(), JSON.stringify(filteredState(state)), { qos:1, retain:true });
+        // Relógio sempre andando pra frente: cópia antiga nunca
+        // sobrescreve a rodada atual, mesmo vindo da conexão reserva.
+        state.updatedAt = Math.max(Date.now(), (state.updatedAt || 0) + 1);
+        if (clients.length){
+          publishConnected(stateTopic(), JSON.stringify(state), { qos:1, retain:true });
+          publishConnected(gananciosoTopic(), JSON.stringify(filteredState(state)), { qos:1, retain:true });
         }
+        saveSession();
         render();
       }
       // Quem vira Ganancioso sai do canal completo (com prêmios) e entra no
       // canal filtrado (só cores) antes do embaralhamento; quando deixa de
       // ser Ganancioso, volta pro canal da plateia.
       function syncChannel(){
-        if (!client || isHost || !state) return;
+        if (!clients.length || isHost || !state) return;
         var shouldFilter = state.gananciosoId === myId;
         if (shouldFilter && !onFilteredChannel){
           onFilteredChannel = true;
-          client.unsubscribe(stateTopic());
-          client.subscribe(gananciosoTopic(), { qos:1 });
+          unsubscribeAll(stateTopic());
+          subscribeAll(gananciosoTopic());
         } else if (!shouldFilter && onFilteredChannel){
           onFilteredChannel = false;
-          client.unsubscribe(gananciosoTopic());
-          client.subscribe(stateTopic(), { qos:1 });
+          unsubscribeAll(gananciosoTopic());
+          subscribeAll(stateTopic());
         }
       }
       // A decisão do Ganancioso NÃO se perde: fica guardada aqui e é
@@ -794,12 +1073,17 @@
       // anfitrião apertar nada. Mesmo sem conexão no toque, a resposta
       // fica guardada e sai sozinha quando a conexão voltar.
       function publishPendingDecision(){
-        if (!client || !pendingDecision) return;
+        if (!clients.length || !pendingDecision || !anyConnected()) return;
         var payload = JSON.stringify(pendingDecision);
-        try {
-          client.publish(decisionTopic(), payload, { qos:1, retain:true });
-          client.publish(actionTopic(), payload, { qos:1 });
-        } catch(e){}
+        publishConnected(decisionTopic(), payload, { qos:1, retain:true });
+        publishConnected(actionTopic(), payload, { qos:1 });
+      }
+      function ensureDecisionRetry(){
+        if (!decisionRetryTimer){
+          decisionRetryTimer = setInterval(function(){
+            if (pendingDecision) publishPendingDecision();
+          }, 1800);
+        }
       }
       function sendDecision(choice, color){
         if (!state) return;
@@ -809,19 +1093,27 @@
           seq:state.decisionSeq, choice:choice, color:color || null
         };
         pendingSeq = state.decisionSeq;
+        saveSession(); // se sair do app agora, a resposta continua guardada
         publishPendingDecision();
-        if (!decisionRetryTimer){
-          decisionRetryTimer = setInterval(function(){
-            if (pendingDecision) publishPendingDecision();
-          }, 1800);
-        }
+        ensureDecisionRetry();
         render();
+      }
+      // Presença tolerante: quem sai pro WhatsApp e volta não some
+      // da sala — fica "reconectando" e só sai da lista depois de
+      // 30 minutos sem dar sinal de vida. Ao voltar, a presença
+      // fresca com o mesmo id limpa o aviso sozinha.
+      function isStale(p){
+        if (!p || p.test || p.id === myId) return false;
+        if (p.staleSince) return true;
+        return Date.now() - (p.ts||0) > 25000;
       }
       function pruneRoster(){
         var now = Date.now();
         Object.keys(roster).forEach(function(id){
           var p = roster[id];
-          if (!p.test && id !== myId && now - (p.ts||0) > 40000) delete roster[id];
+          if (p.test || id === myId) return;
+          var lastSeen = Math.max(p.ts||0, p.staleSince||0);
+          if (now - lastSeen > 1800000) delete roster[id];
         });
       }
       function rosterList(){
@@ -834,19 +1126,47 @@
         return list;
       }
       function rosterSignature(){
-        return rosterList().map(function(p){ return p.id+":"+p.name+":"+(p.host?1:0); }).join("|");
+        return rosterList().map(function(p){
+          return p.id+":"+p.name+":"+(p.host?1:0)+":"+(isStale(p)?1:0);
+        }).join("|");
       }
       function setConn(kind){
         var pill = $("conn-pill"), txt = $("conn-text");
         if (!pill) return;
         pill.className = "pill" + (kind==="live" ? " live" : kind==="down" ? " down" : "");
-        txt.textContent = kind==="live" ? "Ao vivo" : kind==="down" ? "Sem conexão — tentando de novo…" : "Conectando…";
+        txt.textContent = kind==="live" ? "Ao vivo" : "Reconectando…";
+        var btn = $("btn-reconnect");
+        if (btn) btn.classList.toggle("hidden", kind === "live");
+      }
+      // Reconexão de verdade: encerra a conexão velha (que pode estar
+      // "zumbi" depois de sair do app — a tela acha que tá on-line,
+      // mas a presença já caiu) e abre uma nova, reassumindo o mesmo
+      // papel, sala e estado. É isso que faz voltar a ficar on-line.
+      function forceReconnect(){
+        if (!roomCode || $("room").classList.contains("hidden")) return;
+        var now = Date.now();
+        if (now - lastForceAt < 1200) return;
+        lastForceAt = now;
+        connected = false;
+        disconnectedSince = now;
+        setConn("connecting");
+        stopAllClients(true); // eventos das conexões velhas não mexem mais na tela
+        connect();
+        render();
       }
 
       /* ================= ações do anfitrião ================= */
+      var lastHelloPublishAt = 0;
       function handleAction(a){
         if (!a || !state) return;
-        if (a.type === "hello"){ publishState(); return; }
+        if (a.type === "hello"){
+          // Várias pessoas voltando juntas (e pelas duas conexões)
+          // geram vários "hello": uma republicação cobre todo mundo.
+          if (Date.now() - lastHelloPublishAt < 3000) return;
+          lastHelloPublishAt = Date.now();
+          publishState();
+          return;
+        }
         if (a.type !== "decision") return;
         if (a.id !== state.gananciosoId) return;
         // Uma vez só por oferta: reenvios da mesma decisão (e o botão
@@ -1032,44 +1352,92 @@
         el.textContent = msg;
         el.classList.add("show");
       }
-      function enterRoom(codeNorm, name, asHost){
+      function enterRoom(codeNorm, name, asHost, reclaim, resume){
+        // Encerra qualquer conexão anterior pra ela não derrubar a
+        // nova; se era outra sala, avisa que saiu dela de propósito.
+        if (clients.length){
+          if (roomCode && normalizeCode(roomCode) !== codeNorm){
+            publishAll(presenceTopic(myId), JSON.stringify({ id:myId, left:true }), { qos:1, retain:true });
+          }
+          stopAllClients(false);
+        }
         myName = name;
         isHost = asHost;
+        reclaiming = !!(asHost && reclaim);
+        brokerOffset = 0;
+        disconnectedSince = 0;
         roomKey = codeNorm.toLowerCase();
         roomCode = formatCode(codeNorm);
         roster = {};
         roster[myId] = { id:myId, name:myName, host:isHost, ts:Date.now() };
-        state = isHost ? freshState(roomCode, myId, myName) : null;
-        pendingSeq = -1; pendingDecision = null; confirmAction = ""; hostMsg = ""; lastPhase = "";
-        pinnedHostId = null; onFilteredChannel = false;
+        if (resume && Array.isArray(resume.tests)){
+          resume.tests.forEach(function(t){
+            if (t && t.id && t.name) roster[t.id] = { id:t.id, name:t.name, host:false, test:true, ts:Date.now() };
+          });
+        }
+        // Voltando pra mesma sala: a tela já abre exatamente onde
+        // estava (rodada, oferta atual, cores decididas, histórico)
+        // com a cópia guardada no celular, enquanto a conexão
+        // ressincroniza com o estado retido da sala.
+        state = resume && resume.state && resume.state.v === 1
+          ? resume.state
+          : (isHost && !reclaiming ? freshState(roomCode, myId, myName) : null);
+        if (state && !Array.isArray(state.roundHistory)) state.roundHistory = [];
+        if (isHost && state){ state.hostId = myId; state.hostName = myName; }
+        if (!isHost && state && state.gananciosoId === myId) state = filteredState(state);
+        pendingDecision = resume && resume.pendingDecision ? resume.pendingDecision : null;
+        if (pendingDecision && state && pendingDecision.seq !== state.decisionSeq){
+          pendingDecision = null; // já foi registrada enquanto estava fora
+        }
+        pendingSeq = pendingDecision ? pendingDecision.seq : -1;
+        confirmAction = ""; hostMsg = ""; lastPhase = state ? state.phase : "";
+        pinnedHostId = state ? state.hostId : null;
+        onFilteredChannel = !!(state && !isHost && state.gananciosoId === myId);
         joinedAt = Date.now();
-        if (!connect()) return;
         $("entry").classList.add("hidden");
         $("room").classList.remove("hidden");
         $("room-code").textContent = roomCode;
         $("invite-link-text").textContent = inviteLink();
         $("invite-box").classList.toggle("hidden", !isHost);
+        // Guarda a sala no endereço: se a página recarregar enquanto
+        // ele manda o link, volta direto pra essa sala.
+        try { history.replaceState(null, "", "#sala=" + roomCode); } catch(e){}
+        saveSession();
+        connect();
+        if (pendingDecision) ensureDecisionRetry();
+        if (reclaiming) scheduleReclaimCheck();
         render();
         window.scrollTo(0,0);
       }
       function leaveRoom(){
-        if (client){
-          try {
-            if (isHost && state){
-              state.phase = "closed";
-              state.decisionSeq++;
-              client.publish(stateTopic(), JSON.stringify(state), { qos:1, retain:true });
-              client.publish(gananciosoTopic(), JSON.stringify(filteredState(state)), { qos:1, retain:true });
-            }
-            client.publish(presenceTopic(myId), "", { qos:1, retain:true });
-          } catch(e){}
-          var c = client; client = null;
-          setTimeout(function(){ try{ c.end(true); }catch(e){} }, 350);
+        // Sair de propósito apaga a sessão guardada: na próxima vez
+        // a entrada aparece normalmente, sem reassumir sozinho.
+        clearSession();
+        if (clients.length){
+          if (isHost && state && state.phase !== "closed"){
+            state.phase = "closed";
+            state.decisionSeq++;
+            state.updatedAt = Math.max(Date.now(), (state.updatedAt || 0) + 1);
+            publishAll(stateTopic(), JSON.stringify(state), { qos:1, retain:true });
+            publishAll(gananciosoTopic(), JSON.stringify(filteredState(state)), { qos:1, retain:true });
+          }
+          // Saída de propósito avisa "left" (some na hora); queda de
+          // conexão não avisa e vira só "reconectando" pros outros.
+          publishAll(presenceTopic(myId), JSON.stringify({ id:myId, left:true }), { qos:1, retain:true });
+          var old = clients.slice();
+          clients = [];
+          // Fecha limpo depois de entregar os avisos, pra o aviso de
+          // queda não sobrescrever o "left" retido.
+          setTimeout(function(){ old.forEach(function(e){ stopClient(e, false); }); }, 400);
         }
         clearInterval(heartbeatTimer); clearInterval(pruneTimer);
         clearInterval(decisionRetryTimer); decisionRetryTimer = null;
+        clearTimeout(reclaimTimer); reclaiming = false;
         pendingDecision = null; pendingSeq = -1;
-        connected = false; state = null; roster = {}; isHost = false;
+        connected = false; disconnectedSince = 0; hiddenAt = 0;
+        state = null; roster = {}; isHost = false; roomCode = ""; roomKey = "";
+        $("resume-box").classList.add("hidden");
+        try { history.replaceState(null, "", window.location.pathname); } catch(e){}
         $("room").classList.add("hidden");
         $("entry").classList.remove("hidden");
         window.scrollTo(0,0);
@@ -1087,7 +1455,10 @@
           return;
         }
         $("entry-error").classList.remove("show");
-        enterRoom(normalizeCode(makeRoomCode()), name, true);
+        // Voltando pra sala que já estava rolando (saiu pra mandar o
+        // link e a página recarregou): reassume com o mesmo código.
+        if (reclaimCode && isValidCode(reclaimCode)) enterRoom(reclaimCode, name, true, true);
+        else enterRoom(normalizeCode(makeRoomCode()), name, true);
       });
       $("btn-join").addEventListener("click", function(){
         var code = normalizeCode($("join-code").value);
@@ -1107,6 +1478,10 @@
         });
       });
       $("btn-leave").addEventListener("click", leaveRoom);
+      $("btn-reconnect").addEventListener("click", function(){
+        lastForceAt = 0; // toque manual sempre reconecta na hora
+        forceReconnect();
+      });
       function copyText(text, btn, doneLabel){
         var original = btn.textContent;
         function done(){ btn.textContent = doneLabel; setTimeout(function(){ btn.textContent = original; }, 2200); }
@@ -1168,8 +1543,32 @@
         }
         return "";
       }
-      (function initInviteLink(){
+      function resumeSavedSession(saved){
+        myId = saved.myId;
+        enterRoom(saved.roomCode, saved.name, saved.isHost, saved.isHost, saved);
+      }
+      (function initEntry(){
         var code = codeFromUrl();
+        var saved = loadSession();
+        if (saved && saved.name){
+          $("host-name").value = saved.name;
+          $("join-name").value = saved.name;
+        }
+        // Já estava numa sala e voltou (saiu pro WhatsApp, o
+        // navegador recarregou a página, fechou e abriu de novo):
+        // reassume sozinho, com o mesmo nome e papel, sem digitar
+        // nada. Só não reassume se o link aberto for de OUTRA sala.
+        if (saved && !saved.expired && (!code || code === saved.roomCode)){
+          resumeSavedSession(saved);
+          return;
+        }
+        if (saved && !saved.expired && code && code !== saved.roomCode){
+          savedSessionForResume = saved;
+          $("resume-desc").textContent = "Você estava na sala " + saved.roomCode +
+            " como " + saved.name + (saved.isHost ? " (anfitrião)" : "") +
+            ". Esse link é de outra sala — quer voltar pra sua ou entrar nessa nova?";
+          $("resume-box").classList.remove("hidden");
+        }
         if (!code) return;
         $("entry-grid").classList.add("invite-mode");
         $("host-card").classList.add("hidden");
@@ -1181,11 +1580,21 @@
         codeInput.readOnly = true;
         $("btn-join").textContent = "Entrar na plateia";
         $("btn-other-code").classList.remove("hidden");
+        $("btn-host-return").classList.remove("hidden");
         setTimeout(function(){
-          $("join-card").scrollIntoView({ block:"center" });
-          $("join-name").focus({ preventScroll:true });
+          if ($("room").classList.contains("hidden")){
+            $("join-card").scrollIntoView({ block:"center" });
+            if (!$("join-name").value) $("join-name").focus({ preventScroll:true });
+          }
         }, 60);
       })();
+      $("btn-resume").addEventListener("click", function(){
+        if (savedSessionForResume) resumeSavedSession(savedSessionForResume);
+      });
+      $("btn-forget-session").addEventListener("click", function(){
+        clearSession();
+        $("resume-box").classList.add("hidden");
+      });
       $("btn-other-code").addEventListener("click", function(){
         $("entry-grid").classList.remove("invite-mode");
         $("host-card").classList.remove("hidden");
@@ -1196,8 +1605,19 @@
         codeInput.readOnly = false;
         $("btn-join").textContent = "Entrar na sala";
         this.classList.add("hidden");
+        $("btn-host-return").classList.add("hidden");
+        reclaimCode = "";
+        $("btn-create").textContent = "Criar sala";
         codeInput.focus();
         codeInput.select();
+      });
+      $("btn-host-return").addEventListener("click", function(){
+        reclaimCode = normalizeCode($("join-code").value);
+        $("entry-grid").classList.remove("invite-mode");
+        $("host-card").classList.remove("hidden");
+        $("btn-create").textContent = "Voltar como anfitrião da sala " + reclaimCode;
+        $("host-card").scrollIntoView({ block:"center" });
+        $("host-name").focus({ preventScroll:true });
       });
 
       /* ================= render ================= */
@@ -1290,6 +1710,11 @@
 
       function waitingRoomHtml(){
         var waited = Date.now() - joinedAt > 12000;
+        if (isHost){
+          return '<div class="panel"><div class="waiting"><div class="spinner"></div>' +
+            "<h2>Voltando pra sala " + esc(roomCode) + "…</h2>" +
+            '<p class="muted">Recuperando a rodada, os prêmios e quem tá na sala do jeitinho que você deixou.</p></div></div>';
+        }
         return '<div class="panel"><div class="waiting"><div class="spinner"></div>' +
           "<h2>Procurando a sala " + esc(roomCode) + "…</h2>" +
           '<p class="muted">' + (waited
@@ -1298,9 +1723,12 @@
       }
 
       function personBadge(p){
-        if (state && state.gananciosoId === p.id) return '<span class="badge ganancioso">Ganancioso</span>';
-        if (p.host) return '<span class="badge anfitriao">Anfitrião</span>';
-        return '<span class="badge plateia">Plateia</span>';
+        var badge;
+        if (state && state.gananciosoId === p.id) badge = '<span class="badge ganancioso">Ganancioso</span>';
+        else if (p.host) badge = '<span class="badge anfitriao">Anfitrião</span>';
+        else badge = '<span class="badge plateia">Plateia</span>';
+        if (isStale(p)) badge += '<span class="badge reconectando">Reconectando…</span>';
+        return badge;
       }
       function rosterHtml(pickable){
         var list = rosterList();
@@ -1313,9 +1741,9 @@
             var remove = p.test
               ? '<span class="remove" data-action="remove-test" data-id="' + esc(p.id) + '" role="button" aria-label="Remover participante de teste">✕</span>'
               : "";
-            return '<button type="button" class="person pickable' + sel + '" data-action="pick-ganancioso" data-id="' + esc(p.id) + '" data-name="' + esc(p.name) + '">' + inner + remove + "</button>";
+            return '<button type="button" class="person pickable' + sel + (isStale(p) ? " is-stale" : "") + '" data-action="pick-ganancioso" data-id="' + esc(p.id) + '" data-name="' + esc(p.name) + '">' + inner + remove + "</button>";
           }
-          return '<div class="person">' + inner + "</div>";
+          return '<div class="person' + (isStale(p) ? " is-stale" : "") + '">' + inner + "</div>";
         }).join("") + "</div>";
       }
       function rosterPanelHtml(pickable){
@@ -1339,9 +1767,9 @@
         el.classList.remove("hidden");
         var chips = list.map(function(p){
           var isGan = !!(state && state.gananciosoId === p.id);
-          var cls = "presence-chip" + (p.host ? " is-host" : "") + (isGan ? " is-ganancioso" : "");
+          var cls = "presence-chip" + (p.host ? " is-host" : "") + (isGan ? " is-ganancioso" : "") + (isStale(p) ? " is-stale" : "");
           var eu = p.id === myId ? '<span class="badge eu">Você</span>' : "";
-          return '<span class="' + cls + '"><span class="dot" aria-hidden="true"></span>' +
+          return '<span class="' + cls + '"><span class="dot' + (isStale(p) ? " stale" : "") + '" aria-hidden="true"></span>' +
             '<span class="who">' + esc(p.name) + "</span>" + eu + personBadge(p) + "</span>";
         }).join("");
         el.innerHTML =
@@ -1433,10 +1861,14 @@
           if (isCurrent) tag = '<span class="tag dele">' + (state.phase==="revealed" || state.phase==="ready-reveal" ? "Cor final dele" : "Cor dele") + "</span>";
           else if (isOffered) tag = '<span class="tag oferecido">Oferecido</span>';
           else if (decided) tag = '<span class="tag decidido">Decidido</span>';
-          var kindLabel = cell.kind==="pix" ? "💸 Pix" : cell.kind==="good" ? "Prêmio bom" : "Prêmio ruim";
+          // Cópia guardada no celular (voltou do WhatsApp): cores e
+          // decisões já estão certas; os prêmios voltam em segundos
+          // com o estado ao vivo.
+          var kindLabel = !cell.prize ? "Ressincronizando…" :
+            cell.kind==="pix" ? "💸 Pix" : cell.kind==="good" ? "Prêmio bom" : "Prêmio ruim";
           return '<div class="' + cls + '">' +
             '<div class="band" style="background:' + c.hex + ";color:" + c.texto + '"><span>' + esc(c.nome) + "</span>" + tag + "</div>" +
-            '<div class="body"><div class="name">' + esc(cell.prize) + '</div><div class="kind">' + kindLabel + "</div></div></div>";
+            '<div class="body"><div class="name">' + esc(cell.prize || "•••") + '</div><div class="kind">' + kindLabel + "</div></div></div>";
         }).join("") + "</div>";
       }
       function selectedPreviewHtml(){
@@ -1686,7 +2118,7 @@
             var id = el.getAttribute("data-id");
             delete roster[id];
             if (state && state.gananciosoId === id){ state.gananciosoId = null; state.gananciosoName = ""; publishState(); }
-            else render();
+            else { saveSession(); render(); }
             break;
           }
           case "add-test": {
@@ -1712,6 +2144,7 @@
               }
             }
             roster[tid] = { id:tid, name:testName, host:false, test:true, ts:Date.now() };
+            saveSession();
             render();
             break;
           }
@@ -1742,30 +2175,79 @@
         }
       });
 
-      /* Voltou pro app (saiu da call / desbloqueou a tela): ressincroniza
-         na hora, sem esperar o próximo ciclo — reconecta se caiu, o
-         anfitrião republica o estado (e recebe a decisão retida do
-         Ganancioso), e quem não é anfitrião pede o estado atual e
-         reenvia a resposta guardada, se tiver. */
-      function resyncOnReturn(){
-        if (!client || $("room").classList.contains("hidden")) return;
-        if (!connected){
-          try { client.reconnect(); } catch(e){}
-        } else {
+      /* Saiu pro WhatsApp e voltou (ou desbloqueou a tela): ressincroniza
+         na hora, sem esperar o próximo ciclo e sem digitar nada — a
+         sessão guardada mantém nome, papel e sala; a tela já mostra
+         onde estava e a conexão se restabelece sozinha. Vale igual
+         pra anfitrião, plateia e Ganancioso. */
+      function resyncOnReturn(e){
+        if (!roomCode || $("room").classList.contains("hidden")) return;
+        var awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
+        var persisted = !!(e && e.persisted); // voltou do cache do navegador: socket morreu
+        if (!document.hidden) hiddenAt = 0;
+        // Ficou fora alguns segundos, a página veio do cache ou
+        // nenhuma conexão está viva de verdade: reconecta do zero
+        // na hora (principal + reserva) — sala, papel, rodada e
+        // oferta continuam os mesmos, e a presença volta a on-line
+        // com o mesmo id, sem duplicar ninguém na lista.
+        if (persisted || awayMs > 4000 || !clients.length ||
+            (!anyConnected() && Date.now() - disconnectedSince > 3000) ||
+            (e && e.type === "online" && !anyConnected())){
+          forceReconnect();
+          return;
+        }
+        if (anyConnected()){
           publishPresence();
-          if (isHost) publishState();
-          else {
-            try { client.publish(actionTopic(), JSON.stringify({ type:"hello", id:myId, name:myName }), { qos:1 }); } catch(e){}
+          if (isHost && state && !reclaiming) publishState();
+          else if (!isHost) {
+            publishConnected(actionTopic(), JSON.stringify({ type:"hello", id:myId, name:myName }), { qos:1 });
             publishPendingDecision();
           }
         }
         render();
       }
+      function onLeaveScreen(){
+        hiddenAt = Date.now();
+        saveSession(); // guarda exatamente onde estava antes de sair
+      }
       document.addEventListener("visibilitychange", function(){
-        if (!document.hidden) resyncOnReturn();
+        if (document.hidden) onLeaveScreen();
+        else resyncOnReturn();
       });
+      window.addEventListener("pagehide", onLeaveScreen);
       window.addEventListener("pageshow", resyncOnReturn);
+      window.addEventListener("focus", resyncOnReturn);
       window.addEventListener("online", resyncOnReturn);
+      // Ciclo de vida da página no Android: congelou em segundo
+      // plano e descongelou ao voltar.
+      document.addEventListener("freeze", onLeaveScreen);
+      document.addEventListener("resume", resyncOnReturn);
+      // Vigia da conexão: se as duas caírem e a reconexão automática
+      // travar (comum ao voltar de outro app), força novas — girando
+      // os servidores se o apagão durar. Se só uma cair por muito
+      // tempo, troca só ela pela terceira, sem derrubar a que está viva.
+      setInterval(function(){
+        if (!roomCode || $("room").classList.contains("hidden") || document.hidden) return;
+        if (anyConnected()){
+          if (!connected) updateConnStatus();
+          clients.slice().forEach(function(entry){
+            if (!entry.connected && entry.downSince && Date.now() - entry.downSince > 25000){
+              var used = clients.map(function(x){ return x.broker; });
+              var next = BROKERS.filter(function(b){ return used.indexOf(b) < 0; })[0] || entry.broker;
+              stopClient(entry, true);
+              if (typeof mqtt !== "undefined") startClient(next);
+            }
+          });
+          return;
+        }
+        if (connected){ connected = false; setConn("down"); render(); }
+        if (!disconnectedSince) disconnectedSince = Date.now();
+        var downMs = Date.now() - disconnectedSince;
+        if (downMs > 12000){
+          if (downMs > 30000) brokerOffset = (brokerOffset + 1) % BROKERS.length;
+          forceReconnect();
+        }
+      }, 4000);
 
       function confetti(){
         var box = $("confetti");
