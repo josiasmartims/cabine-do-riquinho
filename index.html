@@ -477,6 +477,27 @@
         "Elogio forçado pra plateia",
         "Trocar a foto de capa por um dia"
       ];
+      // Participantes de teste: cada toque sorteia um nome aleatório
+      // em inglês, diferente dos que já estão na sala — nunca duplica.
+      var TEST_NAMES = [
+        "Golden Pineapple",
+        "Crazy Banana",
+        "Royal Chicken",
+        "Magic Sock",
+        "Flying Melon",
+        "Sleepy Squirrel",
+        "Dancing Potato",
+        "Invisible Bicycle",
+        "Broken Umbrella",
+        "Worcestershire Sauce",
+        "Sixth Sheep",
+        "Chrysanthemum Flower",
+        "Lucky Star",
+        "Diamond Broom",
+        "Secret Treasure",
+        "Singing Watermelon",
+        "Thoroughly Confused"
+      ];
       var TOTAL_GANANCIOSOS = 5;
       var PIX_TOTAL_CENTS = 5000;
 
@@ -1226,7 +1247,7 @@
           el.innerHTML = "Anfitrião<small>Você conduz o jogo, " + esc(myName) + ". Pergunta na call e registra aqui!</small>";
         } else if (amGanancioso()){
           el.className = "role-banner ganancioso";
-          el.innerHTML = "⭐ Ganancioso ⭐<small>É você, " + esc(myName) + "! Nada de prêmio na sua tela — só cor.</small>";
+          el.innerHTML = "🤑 Ganancioso 🤑<small>É você, " + esc(myName) + "! Nada de prêmio na sua tela — só cor.</small>";
         } else {
           el.className = "role-banner";
           el.innerHTML = "Plateia<small>Você vê todos os prêmios, " + esc(myName) + ". Grita “troca!” ou “não troca!” na call!</small>";
@@ -1657,7 +1678,27 @@
           }
           case "add-test": {
             var tid = "teste-"+makeId();
-            roster[tid] = { id:tid, name:"Bodeias (teste)", host:false, test:true, ts:Date.now() };
+            // Nome aleatório em inglês a cada toque: embaralha a lista
+            // e pega o primeiro que ainda não esteja na sala — nunca
+            // duplica. Se a lista inteira já estiver na sala, sorteia
+            // de novo com número (Golden Pineapple 2, etc.).
+            var usedNames = Object.keys(roster).map(function(id){
+              return String(roster[id].name).toLowerCase();
+            });
+            var testName = "";
+            for (var round = 1; !testName; round++){
+              var shuffledNames = shuffle(TEST_NAMES);
+              for (var step = 0; step < shuffledNames.length; step++){
+                var baseName = shuffledNames[step] + (round > 1 ? " " + round : "");
+                var candidate = baseName + " (teste)";
+                if (usedNames.indexOf(candidate.toLowerCase()) < 0 &&
+                    usedNames.indexOf(baseName.toLowerCase()) < 0){
+                  testName = candidate;
+                  break;
+                }
+              }
+            }
+            roster[tid] = { id:tid, name:testName, host:false, test:true, ts:Date.now() };
             render();
             break;
           }
