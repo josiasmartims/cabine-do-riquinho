@@ -426,7 +426,7 @@
             <li>Ninguém fala o nome do prêmio na call — só a cor! Quem entregar o jogo perde a vez no sorteio.</li>
             <li>O Pix total da edição é <b>R$ 50</b>. A chance de cada Ganancioso é o que restou dividido por quantos ainda faltam: R$ 10 → R$ 12,50 → R$ 16,67 → R$ 25 → R$ 50, se ninguém ficar com o Pix antes.</li>
             <li>Quem ganha o Pix fica <b>fora das 2 próximas edições</b>.</li>
-            <li>Ninguém precisa sair da call: o Ganancioso responde na tela dele ou falando, e o anfitrião registra.</li>
+            <li>Ninguém precisa sair da call: se o Ganancioso apertar SIM, TROCO / NÃO, FICO na tela dele, atualiza sozinho na tela do anfitrião e da plateia. Se ele responder só falando, o anfitrião registra nos botões de reserva.</li>
           </ul>
         </details>
       </section>
@@ -493,6 +493,8 @@
       var customPrizeText = "";
       var hostMsg = "";
       var pendingSeq = -1;      // decisão enviada pelo Ganancioso aguardando registro
+      var pendingDecision = null; // decisão guardada até o anfitrião confirmar (reenvia sozinha)
+      var decisionRetryTimer = null;
       var confirmAction = "";   // confirmações em dois toques (reiniciar/encerrar)
       var joinedAt = 0;
       var pinnedHostId = null;  // primeiro anfitrião visto nesta sala
@@ -624,6 +626,12 @@
       }
       function presenceTopic(id){ return baseTopic()+"/presenca/"+id; }
       function actionTopic(){ return baseTopic()+"/acoes"; }
+      // Canal da decisão do Ganancioso: publicada RETIDA, então se o
+      // celular do anfitrião estiver em segundo plano (na call) quando
+      // ele responder, a decisão fica guardada e o anfitrião recebe —
+      // e aplica — assim que voltar/reconectar. O seq garante que ela
+      // só é aplicada uma vez por oferta.
+      function decisionTopic(){ return baseTopic()+"/decisao"; }
 
       function connect(){
         if (typeof mqtt === "undefined"){
@@ -644,10 +652,18 @@
           setConn("live");
           client.subscribe(onFilteredChannel ? gananciosoTopic() : stateTopic(), { qos:1 });
           client.subscribe(baseTopic()+"/presenca/+", { qos:1 });
-          if (isHost) client.subscribe(actionTopic(), { qos:1 });
+          if (isHost){
+            client.subscribe(actionTopic(), { qos:1 });
+            // Recebe a decisão retida do Ganancioso, mesmo que ele tenha
+            // respondido enquanto o anfitrião estava fora do app.
+            client.subscribe(decisionTopic(), { qos:1 });
+          }
           publishPresence();
           if (isHost) publishState();
-          else client.publish(actionTopic(), JSON.stringify({ type:"hello", id:myId, name:myName }), { qos:1 });
+          else {
+            client.publish(actionTopic(), JSON.stringify({ type:"hello", id:myId, name:myName }), { qos:1 });
+            publishPendingDecision(); // reenvia a resposta guardada, se houver
+          }
           render();
         });
         client.on("reconnect", function(){ connected=false; setConn("connecting"); });
@@ -665,6 +681,12 @@
                 if (incoming.hostId !== pinnedHostId) return; // estado de outro "anfitrião": ignora
                 if (!Array.isArray(incoming.roundHistory)) incoming.roundHistory = [];
                 state = incoming;
+                // Confirmação da minha decisão: o seq avançou, então o
+                // anfitrião registrou e já avançou pra próxima oferta.
+                if (pendingDecision && incoming.decisionSeq !== pendingDecision.seq){
+                  pendingDecision = null;
+                  pendingSeq = -1;
+                }
                 syncChannel();
                 render();
               }
@@ -680,7 +702,8 @@
                 if (rosterSignature() !== before) render();
               }
             } catch(e){}
-          } else if (topic === actionTopic() && isHost){
+          } else if ((topic === actionTopic() || topic === decisionTopic()) && isHost){
+            if (!text) return;
             try { handleAction(JSON.parse(text)); } catch(e){}
           }
         });
@@ -730,17 +753,35 @@
           client.subscribe(stateTopic(), { qos:1 });
         }
       }
+      // A decisão do Ganancioso NÃO se perde: fica guardada aqui e é
+      // reenviada sozinha a cada poucos segundos (e a cada reconexão)
+      // até o anfitrião registrar e o estado avançar pra próxima
+      // oferta — aí a tela dele e a da plateia atualizam sem o
+      // anfitrião apertar nada. Mesmo sem conexão no toque, a resposta
+      // fica guardada e sai sozinha quando a conexão voltar.
+      function publishPendingDecision(){
+        if (!client || !pendingDecision) return;
+        var payload = JSON.stringify(pendingDecision);
+        try {
+          client.publish(decisionTopic(), payload, { qos:1, retain:true });
+          client.publish(actionTopic(), payload, { qos:1 });
+        } catch(e){}
+      }
       function sendDecision(choice, color){
-        if (!client || !connected || !state) return;
-        pendingSeq = state.decisionSeq;
-        client.publish(actionTopic(), JSON.stringify({
+        if (!state) return;
+        if (pendingDecision && pendingDecision.seq === state.decisionSeq) return;
+        pendingDecision = {
           type:"decision", id:myId, name:myName,
           seq:state.decisionSeq, choice:choice, color:color || null
-        }), { qos:1 });
+        };
+        pendingSeq = state.decisionSeq;
+        publishPendingDecision();
+        if (!decisionRetryTimer){
+          decisionRetryTimer = setInterval(function(){
+            if (pendingDecision) publishPendingDecision();
+          }, 1800);
+        }
         render();
-        setTimeout(function(){
-          if (pendingSeq === (state && state.decisionSeq)){ pendingSeq = -1; render(); }
-        }, 5000);
       }
       function pruneRoster(){
         var now = Date.now();
@@ -774,9 +815,12 @@
         if (a.type === "hello"){ publishState(); return; }
         if (a.type !== "decision") return;
         if (a.id !== state.gananciosoId) return;
+        // Uma vez só por oferta: reenvios da mesma decisão (e o botão
+        // de reserva do anfitrião, se ele apertar junto) caem aqui com
+        // o seq já avançado e são ignorados, sem duplicar.
         if (a.seq !== state.decisionSeq) return;
-        if (state.phase === "initial" && a.choice === "initial") decideInitial(a.color);
-        else if (state.phase === "offer" && (a.choice === "trade" || a.choice === "stay")) decideOffer(a.choice === "trade");
+        if (state.phase === "initial" && a.choice === "initial") decideInitial(a.color, a.seq);
+        else if (state.phase === "offer" && (a.choice === "trade" || a.choice === "stay")) decideOffer(a.choice === "trade", a.seq);
       }
       function hostSelectGanancioso(id, name){
         if (!isHost || !state || state.phase !== "lobby") return;
@@ -859,8 +903,9 @@
         }
         state.decisionSeq++;
       }
-      function decideInitial(color){
+      function decideInitial(color, expectedSeq){
         if (!state || state.phase !== "initial" || !state.initialPair) return;
+        if (expectedSeq != null && expectedSeq !== state.decisionSeq) return;
         if (state.initialPair.indexOf(color) < 0) return;
         var loser = state.initialPair[0] === color ? state.initialPair[1] : state.initialPair[0];
         if (!Array.isArray(state.roundHistory)) state.roundHistory = [];
@@ -872,8 +917,9 @@
         advanceOffer();
         publishState();
       }
-      function decideOffer(trade){
+      function decideOffer(trade, expectedSeq){
         if (!state || state.phase !== "offer") return;
+        if (expectedSeq != null && expectedSeq !== state.decisionSeq) return;
         if (!Array.isArray(state.roundHistory)) state.roundHistory = [];
         state.roundHistory.push({
           kind:"offer", had:state.currentColor, offered:state.offeredColor, traded:!!trade
@@ -960,7 +1006,7 @@
         roster = {};
         roster[myId] = { id:myId, name:myName, host:isHost, ts:Date.now() };
         state = isHost ? freshState(roomCode, myId, myName) : null;
-        pendingSeq = -1; confirmAction = ""; hostMsg = ""; lastPhase = "";
+        pendingSeq = -1; pendingDecision = null; confirmAction = ""; hostMsg = ""; lastPhase = "";
         pinnedHostId = null; onFilteredChannel = false;
         joinedAt = Date.now();
         if (!connect()) return;
@@ -987,6 +1033,8 @@
           setTimeout(function(){ try{ c.end(true); }catch(e){} }, 350);
         }
         clearInterval(heartbeatTimer); clearInterval(pruneTimer);
+        clearInterval(decisionRetryTimer); decisionRetryTimer = null;
+        pendingDecision = null; pendingSeq = -1;
         connected = false; state = null; roster = {}; isHost = false;
         $("room").classList.add("hidden");
         $("entry").classList.remove("hidden");
@@ -1410,7 +1458,7 @@
           html += editionEndHtml();
         } else {
           html += "<h2>🎁 Prêmios atrás das cores</h2>";
-          if (state.lastDecision) html += '<p class="muted" aria-live="polite">' + esc(state.lastDecision) + "</p>";
+          if (state.lastDecision) html += '<div class="shout" style="margin:0 0 14px" aria-live="polite">✓ ' + esc(state.lastDecision) + "</div>";
           html += boardHtml();
           if (state.phase === "initial" && state.initialPair){
             html += '<div class="shout">O Ganancioso está escolhendo entre <span class="big">' +
@@ -1441,6 +1489,13 @@
           '<div class="' + discCls + '" role="img" aria-label="' + esc(caption) + ": " + esc(c.nome) +
           '" style="background:' + c.hex + ";color:" + c.texto + '">' + esc(c.nome) + "</div></div>";
       }
+      function pendingHtml(){
+        return '<p class="muted" style="text-align:center;margin-top:12px" aria-live="polite">' +
+          (connected
+            ? "✓ Resposta enviada! Atualizando a tela do anfitrião e da plateia…"
+            : "📡 Sem conexão agora — tua resposta tá guardada e vai sozinha quando a conexão voltar.") +
+          '<br><button type="button" class="btn btn-ghost btn-small" data-action="g-resend" style="margin-top:9px">Reenviar resposta</button></p>';
+      }
       function gananciosoPanelHtml(){
         var html = '<div class="panel">';
         var pending = pendingSeq === state.decisionSeq;
@@ -1460,7 +1515,7 @@
               ' style="background:' + colorOf(a).hex + ";color:" + colorOf(a).texto + '">Escolho ' + esc(colorOf(a).nome) + "</button>" +
             '<button type="button" class="btn" data-action="g-initial" data-color="' + b + '" ' + (pending?"disabled":"") +
               ' style="background:' + colorOf(b).hex + ";color:" + colorOf(b).texto + '">Escolho ' + esc(colorOf(b).nome) + "</button></div>" +
-            (pending ? '<p class="muted" style="text-align:center;margin-top:12px">Resposta enviada! Aguardando o anfitrião…</p>' : "");
+            (pending ? pendingHtml() : "");
         } else if (state.phase === "offer"){
           // As DUAS cores, grandes e lado a lado: à esquerda a cor atual
           // dele (anel dourado), à direita a cor oferecida (anel rosa).
@@ -1476,7 +1531,7 @@
             '<div class="big-choices">' +
             '<button type="button" class="btn btn-green" data-action="g-trade" ' + (pending?"disabled":"") + ">Sim, troco</button>" +
             '<button type="button" class="btn btn-red" data-action="g-stay" ' + (pending?"disabled":"") + ">Não, fico</button></div>" +
-            (pending ? '<p class="muted" style="text-align:center;margin-top:12px">Resposta enviada! Aguardando o anfitrião…</p>' : "") +
+            (pending ? pendingHtml() : "") +
             // Durante as ofertas, o Ganancioso vê só cores e decisões.
             decisionHistoryHtml(false);
         } else if (state.phase === "ready-reveal"){
@@ -1537,19 +1592,19 @@
           html += '<div class="offer-summary">Pergunta na call:<br>“<span class="c">' + esc(state.gananciosoName) +
             "</span>, você quer <span class=\"c\">" + esc(colorOf(a).nome.toUpperCase()) + "</span> ou <span class=\"c\">" +
             esc(colorOf(b).nome.toUpperCase()) + "</span>?”</div>" +
-            '<p class="muted small">Ele também pode responder na tela dele — aí registra sozinho.</p>' +
+            '<p class="muted small">Se ele responder na tela dele, registra sozinho aqui e na plateia — você não precisa apertar nada. Os botões abaixo são só reserva, se ele responder só falando na call.</p>' +
             '<div class="big-choices">' +
-            '<button type="button" class="btn" data-action="h-initial" data-color="' + a + '" style="background:' + colorOf(a).hex + ";color:" + colorOf(a).texto + '">Ele escolheu ' + esc(colorOf(a).nome) + "</button>" +
-            '<button type="button" class="btn" data-action="h-initial" data-color="' + b + '" style="background:' + colorOf(b).hex + ";color:" + colorOf(b).texto + '">Ele escolheu ' + esc(colorOf(b).nome) + "</button></div>";
+            '<button type="button" class="btn" data-action="h-initial" data-seq="' + state.decisionSeq + '" data-color="' + a + '" style="background:' + colorOf(a).hex + ";color:" + colorOf(a).texto + '">Ele escolheu ' + esc(colorOf(a).nome) + "</button>" +
+            '<button type="button" class="btn" data-action="h-initial" data-seq="' + state.decisionSeq + '" data-color="' + b + '" style="background:' + colorOf(b).hex + ";color:" + colorOf(b).texto + '">Ele escolheu ' + esc(colorOf(b).nome) + "</button></div>";
         } else if (state.phase === "offer"){
           html += '<div class="offer-summary">Pergunta na call:<br>“<span class="c">' + esc(state.gananciosoName) +
             "</span>, você trocaria o <span class=\"c\">" + esc(colorOf(state.currentColor).nome.toUpperCase()) +
             "</span> pelo <span class=\"c\">" + esc(colorOf(state.offeredColor).nome.toUpperCase()) + "</span>?”</div>" +
-            (state.lastDecision ? '<p class="muted" aria-live="polite">' + esc(state.lastDecision) + "</p>" : "") +
-            '<p class="muted small">Ele também pode responder na tela dele — aí registra sozinho e a cor decidida fica cinza pra plateia.</p>' +
+            (state.lastDecision ? '<div class="shout" aria-live="polite">✓ ' + esc(state.lastDecision) + "</div>" : "") +
+            '<p class="muted small">Se ele apertar SIM, TROCO / NÃO, FICO na tela dele, registra sozinho aqui e na plateia e já avança pra próxima oferta — você não precisa apertar nada. Os botões abaixo são só reserva, se ele responder só falando na call.</p>' +
             '<div class="big-choices">' +
-            '<button type="button" class="btn btn-green" data-action="h-trade">Ele trocou</button>' +
-            '<button type="button" class="btn btn-red" data-action="h-stay">Ele ficou</button></div>';
+            '<button type="button" class="btn btn-green" data-action="h-trade" data-seq="' + state.decisionSeq + '">Ele trocou</button>' +
+            '<button type="button" class="btn btn-red" data-action="h-stay" data-seq="' + state.decisionSeq + '">Ele ficou</button></div>';
         } else if (state.phase === "ready-reveal"){
           html += '<div class="offer-summary">Acabaram as ofertas!<br><span class="c">' + esc(state.gananciosoName) +
             "</span> ficou com o <span class=\"c\">" + esc(colorOf(state.currentColor).nome.toUpperCase()) + "</span>.</div>" +
@@ -1611,9 +1666,10 @@
           case "random-prizes": hostRandomPrizes(); break;
           case "clear-prizes": hostClearPrizes(); break;
           case "start": hostStart(); break;
-          case "h-initial": decideInitial(el.getAttribute("data-color")); break;
-          case "h-trade": decideOffer(true); break;
-          case "h-stay": decideOffer(false); break;
+          case "h-initial": decideInitial(el.getAttribute("data-color"), parseInt(el.getAttribute("data-seq"), 10)); break;
+          case "h-trade": decideOffer(true, parseInt(el.getAttribute("data-seq"), 10)); break;
+          case "h-stay": decideOffer(false, parseInt(el.getAttribute("data-seq"), 10)); break;
+          case "g-resend": publishPendingDecision(); break;
           case "g-initial": sendDecision("initial", el.getAttribute("data-color")); break;
           case "g-trade": sendDecision("trade"); break;
           case "g-stay": sendDecision("stay"); break;
@@ -1631,6 +1687,31 @@
             break;
         }
       });
+
+      /* Voltou pro app (saiu da call / desbloqueou a tela): ressincroniza
+         na hora, sem esperar o próximo ciclo — reconecta se caiu, o
+         anfitrião republica o estado (e recebe a decisão retida do
+         Ganancioso), e quem não é anfitrião pede o estado atual e
+         reenvia a resposta guardada, se tiver. */
+      function resyncOnReturn(){
+        if (!client || $("room").classList.contains("hidden")) return;
+        if (!connected){
+          try { client.reconnect(); } catch(e){}
+        } else {
+          publishPresence();
+          if (isHost) publishState();
+          else {
+            try { client.publish(actionTopic(), JSON.stringify({ type:"hello", id:myId, name:myName }), { qos:1 }); } catch(e){}
+            publishPendingDecision();
+          }
+        }
+        render();
+      }
+      document.addEventListener("visibilitychange", function(){
+        if (!document.hidden) resyncOnReturn();
+      });
+      window.addEventListener("pageshow", resyncOnReturn);
+      window.addEventListener("online", resyncOnReturn);
 
       function confetti(){
         var box = $("confetti");
